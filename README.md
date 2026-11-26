@@ -284,3 +284,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT © Josh Hamilton and contributors. Built on [Pi](https://github.com/earendil-works/pi) by Earendil. Provider and product names are trademarks of their respective owners.
+
+## Production deployment
+
+The existing hosted instance runs on Coolify at app.soloagent.dev. It builds `main` via the signed GitHub push webhook and preserves its state in the mounted `/data` volume.
