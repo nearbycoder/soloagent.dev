@@ -29,7 +29,7 @@
     "deploy:site": "node scripts/stamp-site.mjs && cd site && vercel deploy --prod --yes"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   }
