@@ -392,10 +392,14 @@ export class SoloAgent {
       if (outbound.typing) clearInterval(outbound.typing);
     }
     this.#outbound.clear();
+    this.#notices.clear();
+    this.#busy.clear();
     await this.connectors.stopAll();
     await this.mcp.stopAll();
     for (const watcher of this.#watchers.values()) await watcher.stop();
+    this.#watchers.clear();
     await this.#taskWatch?.stop();
+    this.#taskWatch = undefined;
     await this.harness.close(ctx);
     this.db.close();
   }
@@ -532,24 +536,42 @@ export class SoloAgent {
     const conversation = await this.harness.createConversation({ ownership: { kind: "ownerless" }, agent: this.agentChange(agent) }, ctx);
     const id = newId("thr");
     const now = Date.now();
-    this.db.run("INSERT OR REPLACE INTO conversation_agents (conversation_id, agent_id) VALUES (?, ?)", Number(conversation.id), agent.id);
-    this.db.run(
-      `INSERT INTO threads (id, conversation_id, agent_id, source, connector_id, external_key, location, title, agent_version, meta, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    const title = input.title?.trim() || "New conversation";
+    const connectorId = input.connectorId ?? null;
+    const externalKey = input.externalKey ?? null;
+    const location = input.location ?? null;
+    this.db.transaction(() => {
+      this.db.run("INSERT OR REPLACE INTO conversation_agents (conversation_id, agent_id) VALUES (?, ?)", Number(conversation.id), agent.id);
+      this.db.run(
+        `INSERT INTO threads (id, conversation_id, agent_id, source, connector_id, external_key, location, title, agent_version, meta, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        Number(conversation.id),
+        agent.id,
+        input.source,
+        connectorId,
+        externalKey,
+        location,
+        title,
+        this.agents.version(agent),
+        JSON.stringify({ target: input.target } satisfies ThreadMeta),
+        now,
+        now,
+      );
+    });
+    const thread: Thread = {
       id,
-      Number(conversation.id),
-      agent.id,
-      input.source,
-      input.connectorId ?? null,
-      input.externalKey ?? null,
-      input.location ?? null,
-      input.title?.trim() || "New conversation",
-      this.agents.version(agent),
-      JSON.stringify({ target: input.target } satisfies ThreadMeta),
-      now,
-      now,
-    );
-    const thread = this.thread(id)!;
+      agentId: agent.id,
+      source: input.source,
+      connectorId,
+      location,
+      title,
+      preview: "",
+      busy: false,
+      messageCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
     this.emit({ type: "thread.updated", thread });
     return thread;
   }
@@ -557,14 +579,16 @@ export class SoloAgent {
   updateThread(id: string, input: { title?: string; agentId?: string }): Thread {
     const row = this.#row(id);
     if (!row) throw new Error("Thread not found");
-    if (input.title !== undefined) this.db.run("UPDATE threads SET title = ? WHERE id = ?", input.title.trim() || row.title, id);
-    if (input.agentId !== undefined && input.agentId !== row.agent_id) {
-      const agent = this.agents.get(input.agentId);
-      if (!agent) throw new Error("Agent not found");
-      // agent_version 0 forces a reconfigure before the next message.
-      this.db.run("UPDATE threads SET agent_id = ?, agent_version = 0 WHERE id = ?", agent.id, id);
-      this.db.run("INSERT OR REPLACE INTO conversation_agents (conversation_id, agent_id) VALUES (?, ?)", row.conversation_id, agent.id);
-    }
+    this.db.transaction(() => {
+      if (input.title !== undefined) this.db.run("UPDATE threads SET title = ? WHERE id = ?", input.title.trim() || row.title, id);
+      if (input.agentId !== undefined && input.agentId !== row.agent_id) {
+        const agent = this.agents.get(input.agentId);
+        if (!agent) throw new Error("Agent not found");
+        // agent_version 0 forces a reconfigure before the next message.
+        this.db.run("UPDATE threads SET agent_id = ?, agent_version = 0 WHERE id = ?", agent.id, id);
+        this.db.run("INSERT OR REPLACE INTO conversation_agents (conversation_id, agent_id) VALUES (?, ?)", row.conversation_id, agent.id);
+      }
+    });
     const thread = this.thread(id)!;
     this.emit({ type: "thread.updated", thread });
     return thread;
@@ -573,20 +597,35 @@ export class SoloAgent {
   async deleteThread(id: string) {
     const row = this.#row(id);
     if (!row) return;
+    const outbound = this.#outbound.get(id);
+    if (outbound) {
+      if (outbound.timer) clearTimeout(outbound.timer);
+      if (outbound.typing) clearInterval(outbound.typing);
+      this.#outbound.delete(id);
+    }
+    this.#busy.delete(id);
     const conversation = await this.harness.conversation(cid(row.conversation_id), ctx);
     await conversation?.abort(ctx, { background: true }).catch(() => {});
     await this.#watchers.get(id)?.stop();
     this.#watchers.delete(id);
-    this.db.run("DELETE FROM threads WHERE id = ?", id);
+    this.db.transaction(() => {
+      this.db.run("DELETE FROM threads WHERE id = ?", id);
+      this.db.run("DELETE FROM conversation_agents WHERE conversation_id = ?", row.conversation_id);
+    });
     this.emit({ type: "thread.deleted", threadId: id });
   }
 
   async snapshot(id: string): Promise<ThreadSnapshot> {
     const row = this.#row(id);
     if (!row) throw new Error("Thread not found");
-    const { messages, hasMore } = await this.messages(id, undefined, 60);
+    const activeWatcher = this.#watchers.get(id);
+    const cachedLive = activeWatcher?.live;
+    if (cachedLive) {
+      const { messages, hasMore } = await this.messages(id, undefined, 60);
+      return { thread: this.#thread(row), messages, hasMore, live: cachedLive };
+    }
     const conversation = await this.#conversation(row);
-    const view = await conversation.watch(ctx, { min: 1, max: 1 });
+    const [{ messages, hasMore }, view] = await Promise.all([this.messages(id, undefined, 60), conversation.watch(ctx, { min: 1, max: 1 })]);
     const live = withApprovals(toLive(view.value.docs), this.approvals.list({ status: "pending", threadId: id }));
     await view.stop();
     return { thread: this.#thread(row), messages, hasMore, live };
@@ -597,14 +636,17 @@ export class SoloAgent {
     const row = this.#row(id);
     if (!row) throw new Error("Thread not found");
     const conversation = await this.#conversation(row);
-    const messages: Message[] = [];
+    const reversed: Message[] = [];
     let cursor: Record<string, never> | undefined;
     let maxEntryId = before ? eid(Number(before) - 1) : undefined;
     let hasMore = false;
     // Page backwards until we have `limit` visible messages; bookkeeping entries render as nothing.
-    for (let guard = 0; guard < 20 && messages.length < limit; guard++) {
+    for (let guard = 0; guard < 20 && reversed.length < limit; guard++) {
       const page = await conversation.entries({ order: "descending", ...(maxEntryId !== undefined ? { maxEntryId } : {}) }, limit * 2, cursor, ctx);
-      for (const entry of page.items) messages.unshift(...toMessages(entry, id, row.agent_id));
+      for (const entry of page.items) {
+        const mapped = toMessages(entry, id, row.agent_id);
+        for (let k = mapped.length - 1; k >= 0; k--) reversed.push(mapped[k]!);
+      }
       if (!page.next) {
         hasMore = false;
         break;
@@ -613,8 +655,10 @@ export class SoloAgent {
       cursor = page.next as Record<string, never>;
       maxEntryId = undefined;
     }
-    const trimmed = messages.length > limit ? messages.slice(messages.length - limit) : messages;
-    return { messages: trimmed, hasMore: hasMore || messages.length > limit };
+    const overflow = reversed.length > limit;
+    const trimmed = overflow ? reversed.slice(0, limit) : reversed;
+    trimmed.reverse();
+    return { messages: trimmed, hasMore: hasMore || overflow };
   }
 
   /**
@@ -897,8 +941,11 @@ export class SoloAgent {
       });
       row = this.#row(created.id)!;
     } else {
-      // Remember the newest reply target (e.g. the message to reply to on Discord).
-      this.db.run("UPDATE threads SET meta = ?, location = ? WHERE id = ?", JSON.stringify({ target: message.target } satisfies ThreadMeta), message.location, row.id);
+      // Remember the newest reply target (e.g. the message to reply to on Discord) when changed.
+      const nextMeta = JSON.stringify({ target: message.target } satisfies ThreadMeta);
+      if (row.meta !== nextMeta || row.location !== message.location) {
+        this.db.run("UPDATE threads SET meta = ?, location = ? WHERE id = ?", nextMeta, message.location, row.id);
+      }
     }
 
     if (command === "reset" || command === "new") {
@@ -1095,7 +1142,16 @@ export class SoloAgent {
     if (!cost && tokens > 0) {
       // Providers that report no price (subscriptions, the faux provider) are priced from the catalog.
       const model = this.providers.models.getModel(message.provider, message.model);
-      if (model) cost = calculateCost(model, structuredClone(u)).total;
+      if (model) {
+        cost = calculateCost(model, {
+          input: u.input,
+          output: u.output,
+          cacheRead: u.cacheRead,
+          cacheWrite: u.cacheWrite,
+          totalTokens: tokens,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        }).total;
+      }
     }
     if (tokens === 0 && cost === 0) return;
     const row = this.db.get<ThreadRow>("SELECT * FROM threads WHERE conversation_id = ?", conversationId);
@@ -1443,12 +1499,12 @@ export class SoloAgent {
       this.#taskWatch = watch;
       const publish = (graph: import("@earendil-works/pi-durable").TaskGraph) => {
         const nodes = Object.values(graph.tasks);
+        const convIds = [...new Set(nodes.map((node) => Number(node.conversationId)).filter(Number.isFinite))];
         const threadsByConversation = new Map<number, string>();
-        for (const node of nodes) {
-          const convId = Number(node.conversationId);
-          if (!Number.isFinite(convId) || threadsByConversation.has(convId)) continue;
-          const row = this.db.get<{ id: string }>("SELECT id FROM threads WHERE conversation_id = ?", convId);
-          if (row) threadsByConversation.set(convId, row.id);
+        if (convIds.length > 0) {
+          const placeholders = convIds.map(() => "?").join(",");
+          const rows = this.db.all<{ conversation_id: number; id: string }>(`SELECT conversation_id, id FROM threads WHERE conversation_id IN (${placeholders})`, ...convIds);
+          for (const row of rows) threadsByConversation.set(row.conversation_id, row.id);
         }
         this.#tasks = nodes.map((node) => ({
           id: String(node.id),
@@ -1548,6 +1604,10 @@ class ThreadWatcher {
     return this.#listeners.size;
   }
 
+  get live(): LiveState | undefined {
+    return this.#live;
+  }
+
   async add(listener: (event: ServerEvent) => void) {
     this.#listeners.add(listener);
     this.#starting ??= this.#start();
@@ -1575,8 +1635,13 @@ class ThreadWatcher {
         fresh.push(...toMessages(entry, this.threadId, this.agentId));
       }
       if (this.#seen.size > 1000) {
-        const active = call.value.entries.map((e) => String(e.id));
-        this.#seen = new Set([...[...this.#seen].slice(-500), ...active]);
+        const drop = this.#seen.size - 500;
+        let dropped = 0;
+        for (const id of this.#seen) {
+          if (dropped++ >= drop) break;
+          this.#seen.delete(id);
+        }
+        for (const e of call.value.entries) this.#seen.add(String(e.id));
       }
       if (fresh.length) this.#broadcast({ type: "thread.messages", threadId: this.threadId, messages: fresh });
       this.#publishLive(call.value.docs);

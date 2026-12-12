@@ -105,6 +105,14 @@ export const MIGRATIONS: { id: string; sql: string }[] = [
    CREATE INDEX IF NOT EXISTS threads_source_updated ON threads(source, updated_at DESC);
    CREATE INDEX IF NOT EXISTS schedules_at ON schedules(at DESC);`,
   },
+  {
+    // Composite indexes for session expiry sweeps, pending approval thread checks, active automations, and ordered memory queries.
+    id: "070_perf_indexes",
+    sql: `CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
+   CREATE INDEX IF NOT EXISTS approvals_status_thread ON approvals(status, thread_id);
+   CREATE INDEX IF NOT EXISTS automations_enabled_next ON automations(enabled, next_run_at);
+   CREATE INDEX IF NOT EXISTS memories_agent_id_desc ON memories(agent_id, id DESC);`,
+  },
 ];
 
 const MAX_CACHED_STATEMENTS = 256;
@@ -112,22 +120,27 @@ const MAX_CACHED_STATEMENTS = 256;
 export class Db {
   readonly sql: DatabaseSync;
   #stmts = new Map<string, StatementSync>();
+  #inTx = false;
 
   constructor(path: string) {
     this.sql = new DatabaseSync(path);
-    this.sql.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
+    this.sql.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA mmap_size = 67108864; PRAGMA wal_autocheckpoint = 1000;");
     this.#migrate();
   }
 
   #stmt(sql: string): StatementSync {
     let stmt = this.#stmts.get(sql);
-    if (!stmt) {
-      stmt = this.sql.prepare(sql);
-      if (this.#stmts.size >= MAX_CACHED_STATEMENTS) {
-        this.#stmts.delete(this.#stmts.keys().next().value!);
-      }
+    if (stmt) {
+      // Refresh recency for true LRU eviction.
+      this.#stmts.delete(sql);
       this.#stmts.set(sql, stmt);
+      return stmt;
     }
+    stmt = this.sql.prepare(sql);
+    if (this.#stmts.size >= MAX_CACHED_STATEMENTS) {
+      this.#stmts.delete(this.#stmts.keys().next().value!);
+    }
+    this.#stmts.set(sql, stmt);
     return stmt;
   }
 
@@ -164,6 +177,27 @@ export class Db {
 
   run(sql: string, ...params: SqlValue[]) {
     return this.#stmt(sql).run(...params);
+  }
+
+  /** Run multiple statements atomically in one SQLite transaction (reentrant-safe). */
+  transaction<T>(fn: () => T): T {
+    if (this.#inTx) return fn();
+    this.#inTx = true;
+    this.sql.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.sql.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.sql.exec("ROLLBACK");
+      } catch {
+        // already rolled back
+      }
+      throw error;
+    } finally {
+      this.#inTx = false;
+    }
   }
 
   setting(key: string): string | undefined {

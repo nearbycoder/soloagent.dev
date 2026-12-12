@@ -40,8 +40,9 @@ export class MemoryStore {
 
   add(agentId: string, text: string): Memory {
     const clean = cleanText(text);
-    const id = Number(this.#db.run("INSERT INTO memories (agent_id, text, created_at) VALUES (?, ?, ?)", agentId, clean, Date.now()).lastInsertRowid);
-    return this.get(agentId, id)!;
+    const createdAt = Date.now();
+    const id = Number(this.#db.run("INSERT INTO memories (agent_id, text, created_at) VALUES (?, ?, ?)", agentId, clean, createdAt).lastInsertRowid);
+    return { id, agentId, text: clean, createdAt };
   }
 
   update(agentId: string, id: number, text: string): Memory {

@@ -25,14 +25,26 @@ export function toHandle(name: string): string {
 export class AgentStore {
   #db: Db;
   #onChange: (agent: Agent, deleted?: boolean) => void;
+  /** Row-level JSON parse cache keyed by agent id; validates against raw row fields so direct DB edits stay visible. */
+  #parsed = new Map<string, { handle: string; data: string; updatedAt: number; agent: Agent }>();
 
   constructor(db: Db, onChange: (agent: Agent, deleted?: boolean) => void) {
     this.#db = db;
     this.#onChange = onChange;
   }
 
+  #fromRow(row: Row): Agent {
+    const cached = this.#parsed.get(row.id);
+    if (cached && cached.data === row.data && cached.handle === row.handle && cached.updatedAt === row.updated_at) {
+      return cached.agent;
+    }
+    const agent = fromRow(row);
+    this.#parsed.set(row.id, { handle: row.handle, data: row.data, updatedAt: row.updated_at, agent });
+    return agent;
+  }
+
   list(): Agent[] {
-    return this.#db.all<Row>("SELECT * FROM agents ORDER BY created_at").map(fromRow);
+    return this.#db.all<Row>("SELECT * FROM agents ORDER BY created_at").map((row) => this.#fromRow(row));
   }
 
   count(): number {
@@ -41,7 +53,7 @@ export class AgentStore {
 
   get(idOrHandle: string): Agent | undefined {
     const row = this.#db.get<Row>("SELECT * FROM agents WHERE id = ? OR handle = ?", idOrHandle, idOrHandle.toLowerCase());
-    return row ? fromRow(row) : undefined;
+    return row ? this.#fromRow(row) : undefined;
   }
 
   default(): Agent | undefined {
@@ -55,62 +67,68 @@ export class AgentStore {
   }
 
   create(input: AgentInput): Agent {
-    const now = Date.now();
-    const count = this.count();
-    const handle = this.#uniqueHandle(input.handle ? toHandle(input.handle) : toHandle(input.name));
-    const skills = cleanSkills(input.skills ?? ["memory", "web", "delegate", "schedule"]);
-    const agent: Agent = {
-      id: newId("agt"),
-      handle,
-      name: input.name.trim() || "Agent",
-      avatar: input.avatar || AVATARS[count % AVATARS.length]!,
-      color: input.color || PALETTE[count % PALETTE.length]!,
-      description: input.description ?? "",
-      instructions: input.instructions ?? DEFAULT_INSTRUCTIONS,
-      model: input.model ?? null,
-      thinkingLevel: input.thinkingLevel ?? "medium",
-      skills,
-      mcpServers: cleanServerIds(input.mcpServers ?? []),
-      maxTurns: clampTurns(input.maxTurns ?? 40),
-      isDefault: input.isDefault ?? count === 0,
-      approvals: isApprovalPolicy(input.approvals) ? input.approvals : defaultApprovalPolicy(skills),
-      budget: cleanBudget(input.budget),
-      chatAccess: input.chatAccess === true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    if (agent.isDefault) this.#clearDefault();
-    this.#write(agent);
+    const agent = this.#db.transaction(() => {
+      const now = Date.now();
+      const count = this.count();
+      const handle = this.#uniqueHandle(input.handle ? toHandle(input.handle) : toHandle(input.name));
+      const skills = cleanSkills(input.skills ?? ["memory", "web", "delegate", "schedule"]);
+      const created: Agent = {
+        id: newId("agt"),
+        handle,
+        name: input.name.trim() || "Agent",
+        avatar: input.avatar || AVATARS[count % AVATARS.length]!,
+        color: input.color || PALETTE[count % PALETTE.length]!,
+        description: input.description ?? "",
+        instructions: input.instructions ?? DEFAULT_INSTRUCTIONS,
+        model: input.model ?? null,
+        thinkingLevel: input.thinkingLevel ?? "medium",
+        skills,
+        mcpServers: cleanServerIds(input.mcpServers ?? []),
+        maxTurns: clampTurns(input.maxTurns ?? 40),
+        isDefault: input.isDefault ?? count === 0,
+        approvals: isApprovalPolicy(input.approvals) ? input.approvals : defaultApprovalPolicy(skills),
+        budget: cleanBudget(input.budget),
+        chatAccess: input.chatAccess === true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (created.isDefault) this.#clearDefault();
+      this.#write(created);
+      return created;
+    });
     this.#onChange(agent);
     return agent;
   }
 
   update(id: string, input: Partial<AgentInput>): Agent {
-    const current = this.get(id);
-    if (!current) throw new Error("Agent not found");
-    const skills = input.skills ? cleanSkills(input.skills) : current.skills;
-    // Granting the workspace skill turns approvals on unless the same change says otherwise.
-    const gainedWorkspace = skills.includes("workspace") && !current.skills.includes("workspace");
-    const next: Agent = {
-      ...current,
-      ...stripUndefined(input),
-      handle: input.handle !== undefined ? this.#uniqueHandle(toHandle(input.handle), current.id) : current.handle,
-      skills,
-      mcpServers: input.mcpServers ? cleanServerIds(input.mcpServers) : (current.mcpServers ?? []),
-      approvals: isApprovalPolicy(input.approvals)
-        ? input.approvals
-        : gainedWorkspace && current.approvals === "off"
-          ? "risky"
-          : current.approvals,
-      maxTurns: input.maxTurns !== undefined ? clampTurns(input.maxTurns) : current.maxTurns,
-      budget: input.budget !== undefined ? cleanBudget(input.budget, current.budget) : current.budget,
-      chatAccess: input.chatAccess !== undefined ? input.chatAccess === true : current.chatAccess,
-      id: current.id,
-      createdAt: current.createdAt,
-      updatedAt: Math.max(Date.now(), current.updatedAt + 1),
-    };
-    if (next.isDefault && !current.isDefault) this.#clearDefault();
-    this.#write(next);
+    const next = this.#db.transaction(() => {
+      const current = this.get(id);
+      if (!current) throw new Error("Agent not found");
+      const skills = input.skills ? cleanSkills(input.skills) : current.skills;
+      // Granting the workspace skill turns approvals on unless the same change says otherwise.
+      const gainedWorkspace = skills.includes("workspace") && !current.skills.includes("workspace");
+      const updated: Agent = {
+        ...current,
+        ...stripUndefined(input),
+        handle: input.handle !== undefined ? this.#uniqueHandle(toHandle(input.handle), current.id) : current.handle,
+        skills,
+        mcpServers: input.mcpServers ? cleanServerIds(input.mcpServers) : (current.mcpServers ?? []),
+        approvals: isApprovalPolicy(input.approvals)
+          ? input.approvals
+          : gainedWorkspace && current.approvals === "off"
+            ? "risky"
+            : current.approvals,
+        maxTurns: input.maxTurns !== undefined ? clampTurns(input.maxTurns) : current.maxTurns,
+        budget: input.budget !== undefined ? cleanBudget(input.budget, current.budget) : current.budget,
+        chatAccess: input.chatAccess !== undefined ? input.chatAccess === true : current.chatAccess,
+        id: current.id,
+        createdAt: current.createdAt,
+        updatedAt: Math.max(Date.now(), current.updatedAt + 1),
+      };
+      if (updated.isDefault && !current.isDefault) this.#clearDefault();
+      this.#write(updated);
+      return updated;
+    });
     this.#onChange(next);
     return next;
   }
@@ -119,6 +137,7 @@ export class AgentStore {
     const agent = this.get(id);
     if (!agent) return;
     this.#db.run("DELETE FROM agents WHERE id = ?", agent.id);
+    this.#parsed.delete(agent.id);
     if (agent.isDefault) {
       const next = this.list()[0];
       if (next) this.update(next.id, { isDefault: true });
@@ -143,15 +162,17 @@ export class AgentStore {
 
   #write(agent: Agent) {
     const { id, handle, createdAt, updatedAt, ...data } = agent;
+    const raw = JSON.stringify(data);
     this.#db.run(
       `INSERT INTO agents (id, handle, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET handle = excluded.handle, data = excluded.data, updated_at = excluded.updated_at`,
       id,
       handle,
-      JSON.stringify(data),
+      raw,
       createdAt,
       updatedAt,
     );
+    this.#parsed.set(id, { handle, data: raw, updatedAt, agent });
   }
 }
 

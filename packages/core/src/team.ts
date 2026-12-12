@@ -40,10 +40,17 @@ export async function hashPassword(password: string): Promise<string> {
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [scheme, n, r, p, salt, hash] = stored.split("$");
+  const [scheme, nStr, rStr, pStr, salt, hash] = stored.split("$");
   if (scheme !== "scrypt" || !salt || !hash) return false;
+  const N = Number(nStr);
+  const r = Number(rStr);
+  const p = Number(pStr);
+  if (!Number.isInteger(N) || !Number.isInteger(r) || !Number.isInteger(p) || N < 1024 || N > 131072 || (N & (N - 1)) !== 0 || r < 1 || r > 16 || p < 1 || p > 4) {
+    return false;
+  }
   const expected = Buffer.from(hash, "base64url");
-  const key = await scrypt(password, Buffer.from(salt, "base64url"), Number(n), Number(r), Number(p), expected.length);
+  if (expected.length < 16 || expected.length > 64) return false;
+  const key = await scrypt(password, Buffer.from(salt, "base64url"), N, r, p, expected.length);
   return key.length === expected.length && timingSafeEqual(key, expected);
 }
 
@@ -72,6 +79,7 @@ export class TeamError extends Error {
 export class TeamStore {
   #db: Db;
   #changed: () => void;
+  #lastSessionSweep = 0;
 
   /** `changed` runs when a user's role, name, or sessions change, so open connections can re-check access. */
   constructor(db: Db, changed: () => void = () => {}) {
@@ -134,7 +142,10 @@ export class TeamStore {
     const token = `sas_${randomBytes(32).toString("base64url")}`;
     const now = Date.now();
     const expiresAt = now + SESSION_TTL;
-    this.#db.run("DELETE FROM sessions WHERE expires_at < ?", now);
+    if (now - this.#lastSessionSweep > 60_000) {
+      this.#lastSessionSweep = now;
+      this.#db.run("DELETE FROM sessions WHERE expires_at < ?", now);
+    }
     this.#db.run("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)", sha256(token), userId, now, expiresAt);
     return { token, expiresAt };
   }
@@ -145,9 +156,9 @@ export class TeamStore {
       "SELECT users.*, sessions.expires_at FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.token_hash = ?",
       sha256(token),
     );
-    if (!row || row.expires_at < Date.now()) return undefined;
-    // Touch at most once a minute.
     const now = Date.now();
+    if (!row || row.expires_at < now) return undefined;
+    // Touch at most once a minute.
     if (!row.last_seen_at || now - row.last_seen_at > 60_000) this.#db.run("UPDATE users SET last_seen_at = ? WHERE id = ?", now, row.id);
     return toUser(row);
   }
@@ -275,16 +286,27 @@ const norm = (value: string) => value.trim().toLowerCase().replace(/^[@#]/, "");
 /** Does a list allow any of these identities? An empty list allows everyone. */
 export function listAllows(list: readonly string[], ...identities: (string | undefined | null)[]): boolean {
   if (list.length === 0) return true;
-  const wanted = new Set(list.map(norm));
-  return identities.some((id) => !!id && wanted.has(norm(id)));
+  if (list.length <= 4) {
+    for (const id of identities) {
+      if (!id) continue;
+      const n = norm(id);
+      for (let i = 0; i < list.length; i++) if (norm(list[i]!) === n) return true;
+    }
+    return false;
+  }
+  const wanted = new Set<string>();
+  for (let i = 0; i < list.length; i++) wanted.add(norm(list[i]!));
+  for (const id of identities) if (id && wanted.has(norm(id))) return true;
+  return false;
 }
 
 // ───────────────────────────── ledger ─────────────────────────────
 
+const DAY_MS = 86_400_000;
+
 export function startOfUtcDay(at = Date.now()): number {
-  const day = new Date(at);
-  day.setUTCHours(0, 0, 0, 0);
-  return day.getTime();
+  const rem = ((at % DAY_MS) + DAY_MS) % DAY_MS;
+  return at - rem;
 }
 
 export type SpendRecord = {

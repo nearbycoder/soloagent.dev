@@ -27,27 +27,36 @@ type AnyMessage = {
 export function textOf(content: AnyMessage["content"]): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content
-    .map((block) => (block.type === "text" ? (block.text ?? "") : block.type === "image" ? "[image]" : ""))
-    .filter(Boolean)
-    .join("\n");
+  let out = "";
+  for (let i = 0; i < content.length; i++) {
+    const block = content[i]!;
+    const part = block.type === "text" ? (block.text ?? "") : block.type === "image" ? "[image]" : "";
+    if (part) out = out ? `${out}\n${part}` : part;
+  }
+  return out;
 }
 
-function thinkingOf(content: AnyMessage["content"]): string | undefined {
-  if (!Array.isArray(content)) return undefined;
-  const text = content
-    .filter((b) => b.type === "thinking")
-    .map((b) => b.thinking ?? "")
-    .join("\n")
-    .trim();
-  return text || undefined;
-}
-
-function toolCallsOf(content: AnyMessage["content"]): ToolCallInfo[] {
-  if (!Array.isArray(content)) return [];
-  return content
-    .filter((b) => b.type === "toolCall")
-    .map((b) => ({ id: b.id ?? "", name: b.name ?? "tool", args: b.arguments ?? {} }));
+/** Single-pass extraction of text, thinking, and tool calls from message content blocks. */
+function extractBlocks(content: AnyMessage["content"]): { text: string; thinking: string | undefined; toolCalls: ToolCallInfo[] } {
+  if (typeof content === "string") return { text: content, thinking: undefined, toolCalls: [] };
+  if (!Array.isArray(content)) return { text: "", thinking: undefined, toolCalls: [] };
+  let text = "";
+  let thinking = "";
+  const toolCalls: ToolCallInfo[] = [];
+  for (let i = 0; i < content.length; i++) {
+    const b = content[i]!;
+    if (b.type === "text") {
+      if (b.text) text = text ? `${text}\n${b.text}` : b.text;
+    } else if (b.type === "image") {
+      text = text ? `${text}\n[image]` : "[image]";
+    } else if (b.type === "thinking") {
+      if (b.thinking) thinking = thinking ? `${thinking}\n${b.thinking}` : b.thinking;
+    } else if (b.type === "toolCall") {
+      toolCalls.push({ id: b.id ?? "", name: b.name ?? "tool", args: b.arguments ?? {} });
+    }
+  }
+  const trimmedThinking = thinking.trim();
+  return { text, thinking: trimmedThinking || undefined, toolCalls };
 }
 
 export function usageOf(usage: AnyMessage["usage"]): Usage | undefined {
@@ -75,15 +84,16 @@ export function toMessages(entry: EntryRecord, threadId: string, agentId: string
       return [{ id, kind: "user", threadId, author: { name: "You", source: "api" }, text: textOf(message?.content), at }];
     case "pi.assistant": {
       if (!message) return [];
+      const extracted = extractBlocks(message.content);
       return [
         {
           id,
           kind: "assistant",
           threadId,
           agentId,
-          text: textOf(message.content),
-          thinking: thinkingOf(message.content),
-          toolCalls: toolCallsOf(message.content),
+          text: extracted.text,
+          thinking: extracted.thinking,
+          toolCalls: extracted.toolCalls,
           model: message.provider && message.model ? `${message.provider}/${message.model}` : undefined,
           usage: usageOf(message.usage),
           stopReason: message.stopReason,
@@ -128,9 +138,7 @@ export function toLive(docs: Readonly<Record<string, unknown>>): LiveState {
     busy: live.run !== undefined,
     queued: Array.isArray(inbox.items) ? inbox.items.length : 0,
     turns: live.run?.turns ?? 0,
-    partial: message
-      ? { text: textOf(message.content), thinking: thinkingOf(message.content), toolCalls: toolCallsOf(message.content) }
-      : undefined,
+    partial: message ? extractBlocks(message.content) : undefined,
     tools: (live.tools ?? []).map((slot) => ({
       callId: slot.callId,
       name: slot.name,
@@ -142,25 +150,38 @@ export function toLive(docs: Readonly<Record<string, unknown>>): LiveState {
   };
 }
 
+const RE_CODE_FENCE = /```[\s\S]*?(```|$)/g;
+const RE_TABLE_RULE = /^\s*\|?\s*:?-{3,}/;
+const RE_TABLE_ROW = /^\s*\|/;
+const RE_PIPE = /\|/g;
+const RE_IMAGE = /!\[([^\]]*)\]\([^)]*\)/g;
+const RE_LINK = /\[([^\]]+)\]\([^)]*\)/g;
+const RE_HEADING = /(^|\s)#{1,6}\s+/g;
+const RE_QUOTE = /(^|\s)>\s+/g;
+const RE_INLINE = /(\*\*|\*|`)(\S(?:.*?\S)?)\1/g;
+const RE_UNDERSCORE = /(^|\s)(__|_)(\S(?:.*?\S)?)\2(?=\s|[.,!?;:]|$)/g;
+const RE_WS = /\s+/g;
+
 /**
  * One plain line from a markdown answer, for thread previews and the activity feed: no code, tables, headings,
  * emphasis, or link syntax.
  */
 export function plainPreview(markdown: string, max = 140): string {
-  const text = markdown
-    .replace(/```[\s\S]*?(```|$)/g, " ")
+  const withoutCode = markdown.replace(RE_CODE_FENCE, " ");
+  const bounded = withoutCode.length > Math.max(max * 16, 4096) ? withoutCode.slice(0, Math.max(max * 16, 4096)) : withoutCode;
+  const text = bounded
     .split("\n")
-    .filter((line) => !/^\s*\|?\s*:?-{3,}/.test(line))
-    .map((line) => (/^\s*\|/.test(line) ? line.replace(/\|/g, " ") : line))
+    .filter((line) => !RE_TABLE_RULE.test(line))
+    .map((line) => (RE_TABLE_ROW.test(line) ? line.replace(RE_PIPE, " ") : line))
     .join(" ")
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/(^|\s)#{1,6}\s+/g, "$1")
-    .replace(/(^|\s)>\s+/g, "$1")
-    .replace(/(\*\*|\*|`)(\S(?:.*?\S)?)\1/g, "$2")
+    .replace(RE_IMAGE, "$1")
+    .replace(RE_LINK, "$1")
+    .replace(RE_HEADING, "$1")
+    .replace(RE_QUOTE, "$1")
+    .replace(RE_INLINE, "$2")
     // Underscore emphasis only at word edges, so snake_case names survive.
-    .replace(/(^|\s)(__|_)(\S(?:.*?\S)?)\2(?=\s|[.,!?;:]|$)/g, "$1$3")
-    .replace(/\s+/g, " ")
+    .replace(RE_UNDERSCORE, "$1$3")
+    .replace(RE_WS, " ")
     .trim();
   return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 }

@@ -15,8 +15,10 @@ import { type Db, newId } from "./db.ts";
 
 /** Tools the "risky" policy always asks about. `web_fetch` is GET-only, so it is not on the list. */
 export const RISKY_TOOLS: readonly string[] = ["bash", "write", "edit"];
+const RISKY_TOOL_SET = new Set(RISKY_TOOLS);
 /** Tools even the "all" policy never asks about. */
 export const READ_ONLY_TOOLS: readonly string[] = ["read", "recall", "web_search", "tool_search"];
+const READ_ONLY_TOOL_SET = new Set(READ_ONLY_TOOLS);
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const SETTINGS_KEY = "approval_settings";
 /** setTimeout's limit; longer waits re-arm. */
@@ -33,8 +35,8 @@ export function isApprovalPolicy(value: unknown): value is ApprovalPolicy {
 /** Whether a call to `tool` waits for a human under `policy`. */
 export function needsApproval(policy: ApprovalPolicy, tool: string, riskyTools: readonly string[] = []): boolean {
   if (policy === "off") return false;
-  if (policy === "all") return !READ_ONLY_TOOLS.includes(tool);
-  return RISKY_TOOLS.includes(tool) || riskyTools.some((pattern) => toolMatches(pattern, tool));
+  if (policy === "all") return !READ_ONLY_TOOL_SET.has(tool);
+  return RISKY_TOOL_SET.has(tool) || riskyTools.some((pattern) => toolMatches(pattern, tool));
 }
 
 /** An exact tool name, or a prefix ending in `*`: `mcp__github__*` covers every tool of that MCP server. */
@@ -143,6 +145,7 @@ export class ApprovalStore {
   #db: Db;
   #onChange: (approval: Approval, created: boolean) => void;
   #waiters = new Map<string, Set<(approval: Approval) => void>>();
+  #settingsCache: { raw: string | undefined; value: ApprovalSettings } | undefined;
 
   constructor(db: Db, onChange: (approval: Approval, created: boolean) => void) {
     this.#db = db;
@@ -151,11 +154,14 @@ export class ApprovalStore {
 
   settings(): ApprovalSettings {
     const stored = this.#db.setting(SETTINGS_KEY);
+    if (this.#settingsCache && this.#settingsCache.raw === stored) return this.#settingsCache.value;
     const parsed = stored ? (JSON.parse(stored) as Partial<ApprovalSettings>) : {};
-    return {
+    const value: ApprovalSettings = {
       timeoutMs: typeof parsed.timeoutMs === "number" && parsed.timeoutMs > 0 ? parsed.timeoutMs : DEFAULT_APPROVAL_TIMEOUT_MS,
       riskyTools: Array.isArray(parsed.riskyTools) ? parsed.riskyTools.filter((t) => typeof t === "string") : [],
     };
+    this.#settingsCache = { raw: stored, value };
+    return value;
   }
 
   setSettings(input: Partial<ApprovalSettings>): ApprovalSettings {
@@ -164,7 +170,9 @@ export class ApprovalStore {
       timeoutMs: input.timeoutMs !== undefined ? Math.max(1_000, Math.min(30 * 24 * 3_600_000, Math.round(Number(input.timeoutMs) || 0))) : current.timeoutMs,
       riskyTools: input.riskyTools !== undefined ? [...new Set(input.riskyTools.map((t) => String(t).trim()).filter(Boolean))] : current.riskyTools,
     };
-    this.#db.setSetting(SETTINGS_KEY, JSON.stringify(next));
+    const raw = JSON.stringify(next);
+    this.#db.setSetting(SETTINGS_KEY, raw);
+    this.#settingsCache = { raw, value: next };
     return next;
   }
 
@@ -206,22 +214,38 @@ export class ApprovalStore {
     created: boolean;
   } {
     const now = Date.now();
+    const id = newId("apr");
+    const expiresAt = now + input.timeoutMs;
+    const args = input.args ?? {};
     const result = this.#db.run(
       `INSERT OR IGNORE INTO approvals (id, task_id, call_id, conversation_id, thread_id, agent_id, tool, args, status, created_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      newId("apr"),
+      id,
       input.taskId,
       input.callId,
       input.conversationId,
       input.threadId,
       input.agentId,
       input.tool,
-      JSON.stringify(input.args ?? {}),
+      JSON.stringify(args),
       now,
-      now + input.timeoutMs,
+      expiresAt,
     );
-    const approval = this.forTask(input.taskId)!;
     const created = result.changes > 0;
+    const approval: Approval = created
+      ? {
+          id,
+          taskId: input.taskId,
+          callId: input.callId,
+          threadId: input.threadId,
+          agentId: input.agentId,
+          tool: input.tool,
+          args,
+          status: "pending",
+          createdAt: now,
+          expiresAt,
+        }
+      : this.forTask(input.taskId)!;
     if (created) this.#onChange(approval, true);
     return { approval, created };
   }

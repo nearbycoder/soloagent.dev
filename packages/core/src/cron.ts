@@ -45,14 +45,23 @@ const MACROS: Record<string, string> = {
 
 export class CronError extends Error {}
 
+const parsedCronCache = new Map<string, Cron>();
+const MAX_CRON_CACHE = 256;
+
 export function parseCron(expression: string): Cron {
   const source = expression.trim().replace(/\s+/g, " ");
+  const cached = parsedCronCache.get(source);
+  if (cached) {
+    parsedCronCache.delete(source);
+    parsedCronCache.set(source, cached);
+    return cached;
+  }
   const expanded = MACROS[source.toLowerCase()] ?? source;
   const parts = expanded.split(" ");
   if (parts.length !== 5) throw new CronError(`A cron expression has 5 fields (minute hour day month weekday); got ${parts.length}: "${source}"`);
   const [m, h, dom, mon, dow] = parts as [string, string, string, string, string];
   const weekdays = new Set(field(dow, 0, 7, WEEKDAYS, "day of week").map((d) => (d === 7 ? 0 : d)));
-  return {
+  const parsed: Cron = {
     source,
     minutes: field(m, 0, 59, undefined, "minute"),
     hours: field(h, 0, 23, undefined, "hour"),
@@ -62,6 +71,9 @@ export function parseCron(expression: string): Cron {
     anyDay: dom === "*" || dom === "?",
     anyWeekday: dow === "*" || dow === "?",
   };
+  if (parsedCronCache.size >= MAX_CRON_CACHE) parsedCronCache.delete(parsedCronCache.keys().next().value!);
+  parsedCronCache.set(source, parsed);
+  return parsed;
 }
 
 /** Whether `expression` parses; returns the error message otherwise. */
@@ -116,27 +128,35 @@ function value(text: string, min: number, max: number, names: string[] | undefin
 type Wall = { year: number; month: number; day: number; hour: number; minute: number };
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
+const MAX_FORMATTERS = 128;
 
 function formatter(timeZone: string): Intl.DateTimeFormat {
   let f = formatters.get(timeZone);
-  if (!f) {
-    f = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hourCycle: "h23",
-      year: "numeric",
-      month: "numeric",
-      day: "numeric",
-      hour: "numeric",
-      minute: "numeric",
-      second: "numeric",
-    });
+  if (f) {
+    formatters.delete(timeZone);
     formatters.set(timeZone, f);
+    return f;
   }
+  f = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+  });
+  if (formatters.size >= MAX_FORMATTERS) formatters.delete(formatters.keys().next().value!);
+  formatters.set(timeZone, f);
   return f;
 }
 
+const isUtcZone = (tz: string) => tz === "UTC" || tz === "Etc/UTC" || tz === "GMT";
+
 /** Whether `timeZone` is an IANA zone this runtime knows. */
 export function isTimeZone(timeZone: string): boolean {
+  if (isUtcZone(timeZone)) return true;
   try {
     formatter(timeZone);
     return true;
@@ -152,6 +172,10 @@ export function localTimeZone(): string {
 
 /** Wall clock time of an instant in a zone. */
 export function wallTime(at: number, timeZone: string): Wall & { second: number } {
+  if (isUtcZone(timeZone)) {
+    const d = new Date(at);
+    return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour: d.getUTCHours(), minute: d.getUTCMinutes(), second: d.getUTCSeconds() };
+  }
   const parts: Record<string, number> = {};
   for (const part of formatter(timeZone).formatToParts(at)) if (part.type !== "literal") parts[part.type] = Number(part.value);
   return { year: parts.year!, month: parts.month!, day: parts.day!, hour: parts.hour! % 24, minute: parts.minute!, second: parts.second! };
@@ -172,13 +196,15 @@ const sameWall = (a: Wall, b: Wall) => a.year === b.year && a.month === b.month 
  */
 export function zonedInstant(wall: Wall, timeZone: string): number {
   const naive = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute);
+  if (isUtcZone(timeZone)) return naive;
   const before = offsetAt(naive - 30 * 3_600_000, timeZone);
   const after = offsetAt(naive + 30 * 3_600_000, timeZone);
-  const candidates = [...new Set([naive - before, naive - after])].sort((a, b) => a - b);
+  if (before === after) return naive - before;
+  const candidates = [naive - before, naive - after].sort((a, b) => a - b);
   for (const at of candidates) if (sameWall(wallTime(at, timeZone), wall)) return at;
   // Skipped by a jump forward: find the first minute after the gap.
-  let lo = Math.min(...candidates);
-  let hi = Math.max(...candidates);
+  let lo = candidates[0]!;
+  let hi = candidates[1]!;
   while (hi - lo > 60_000) {
     const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
     if (offsetAt(mid, timeZone) === before) lo = mid;
