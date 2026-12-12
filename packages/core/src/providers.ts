@@ -6,6 +6,8 @@ import type { SealedCredentialStore } from "./credentials.ts";
 
 /** Subscriptions and popular APIs, shown first. */
 const FEATURED = ["demo", "anthropic", "openai", "github-copilot", "google", "openrouter", "xai", "openai-codex", "groq", "mistral", "deepseek"];
+const FEATURED_RANK = new Map(FEATURED.map((id, i) => [id, i]));
+const MODELS_CACHE = new WeakMap<readonly unknown[], ProviderInfo["models"]>();
 
 /** Providers that only make sense in a test harness or need a desktop session. */
 const HIDDEN = new Set(["typesafe", "faux"]);
@@ -30,9 +32,9 @@ export class ProviderHub {
     const providers = this.models.getProviders().filter((p) => !HIDDEN.has(p.id));
     const infos = await Promise.all(providers.map((provider) => this.#info(provider)));
     return infos.sort((a, b) => {
-      const fa = FEATURED.indexOf(a.id);
-      const fb = FEATURED.indexOf(b.id);
-      if (fa !== fb) return (fa === -1 ? 999 : fa) - (fb === -1 ? 999 : fb);
+      const fa = FEATURED_RANK.get(a.id) ?? 999;
+      const fb = FEATURED_RANK.get(b.id) ?? 999;
+      if (fa !== fb) return fa - fb;
       return a.name.localeCompare(b.name);
     });
   }
@@ -65,16 +67,10 @@ export class ProviderHub {
     } catch {
       configured = null;
     }
-    const oauth = provider.auth.oauth;
-    return {
-      id: provider.id,
-      name: provider.name,
-      oauth: oauth ? { label: oauth.loginLabel ?? oauth.name, subscription: oauth.isSubscription === true } : null,
-      apiKey: provider.auth.apiKey !== undefined,
-      configured,
-      featured: FEATURED.includes(provider.id),
-      models: provider
-        .getModels()
+    const rawModels = provider.getModels();
+    let models = MODELS_CACHE.get(rawModels);
+    if (!models) {
+      models = rawModels
         .filter((m) => m.type === undefined || m.type === "chat")
         .map((m) => ({
           id: m.id,
@@ -84,7 +80,18 @@ export class ProviderHub {
           contextWindow: m.contextWindow,
           maxTokens: m.maxTokens,
           cost: { input: m.cost.input, output: m.cost.output },
-        })),
+        }));
+      MODELS_CACHE.set(rawModels, models);
+    }
+    const oauth = provider.auth.oauth;
+    return {
+      id: provider.id,
+      name: provider.name,
+      oauth: oauth ? { label: oauth.loginLabel ?? oauth.name, subscription: oauth.isSubscription === true } : null,
+      apiKey: provider.auth.apiKey !== undefined,
+      configured,
+      featured: FEATURED_RANK.has(provider.id),
+      models,
     };
   }
 
@@ -162,7 +169,14 @@ class LoginFlow {
   }
 
   snapshot(): LoginFlowState {
-    return structuredClone(this.state);
+    const s = this.state;
+    return {
+      ...s,
+      authUrl: s.authUrl ? { ...s.authUrl } : undefined,
+      deviceCode: s.deviceCode ? { ...s.deviceCode } : undefined,
+      prompt: s.prompt ? { ...s.prompt, options: s.prompt.options?.map((o) => ({ ...o })) } : undefined,
+      log: s.log.map((entry) => (entry.links ? { ...entry, links: entry.links.map((l) => ({ ...l })) } : { ...entry })),
+    };
   }
 
   #update(change: Partial<LoginFlowState>) {

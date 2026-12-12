@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -112,15 +112,25 @@ export function kindOf(name: string, mimeType: string): AttachmentKind {
   return "other";
 }
 
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8");
+
 /** Text when the bytes are valid UTF-8 without NUL bytes: for files of unknown type such as `Makefile.local`. */
 function looksLikeText(bytes: Uint8Array): boolean {
   const head = bytes.subarray(0, 8192);
   if (head.includes(0)) return false;
   try {
-    new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: true });
+    UTF8_FATAL.decode(head, { stream: true });
     return true;
   } catch {
     return false;
+  } finally {
+    // Reset decoder state in case the final byte sequence was partial.
+    try {
+      UTF8_FATAL.decode();
+    } catch {
+      // ignore trailing incomplete byte sequence on the 8 KiB probe boundary
+    }
   }
 }
 
@@ -192,7 +202,7 @@ export async function attachmentContent(files: AttachmentFile[], options: Attach
         continue;
       }
       const cut = size > budget;
-      const body = new TextDecoder("utf-8").decode(cut ? cutUtf8(file.bytes, budget) : file.bytes);
+      const body = UTF8_DECODER.decode(cut ? cutUtf8(file.bytes, budget) : file.bytes);
       textBudget -= Math.min(size, budget);
       const fence = "`".repeat(Math.max(3, longestRun(body, "`") + 1));
       const note = cut ? `\n[truncated: showing the first ${formatBytes(budget)} of ${formatBytes(size)}]${savedNote}` : "";
@@ -265,7 +275,7 @@ export class FileStore {
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const path = join(this.dir, sha256);
     if (!existsSync(path)) {
-      const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+      const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, bytes, { mode: 0o600 });
       renameSync(tmp, path);
     }
@@ -317,6 +327,15 @@ export function externalizeImages(blocks: (TextContent | ImageContent)[], store:
 /** Swap markers in user messages back to image blocks, read from the store. */
 export async function expandImageMarkers(messages: readonly PiMessage[], store: FileStore): Promise<readonly PiMessage[]> {
   if (!messages.some((m) => m.role === "user" && Array.isArray(m.content) && m.content.some((b) => b.type === "text" && b.text.startsWith("[solo:file ")))) return messages;
+  const cache = new Map<string, Promise<string | undefined>>();
+  const loadBase64 = (sha256: string) => {
+    let pending = cache.get(sha256);
+    if (!pending) {
+      pending = store.read(sha256).then((bytes) => (bytes ? Buffer.from(bytes).toString("base64") : undefined));
+      cache.set(sha256, pending);
+    }
+    return pending;
+  };
   return Promise.all(
     messages.map(async (message) => {
       if (message.role !== "user" || !Array.isArray(message.content)) return message;
@@ -324,8 +343,8 @@ export async function expandImageMarkers(messages: readonly PiMessage[], store: 
         message.content.map(async (block): Promise<TextContent | ImageContent> => {
           const match = block.type === "text" ? MARKER.exec(block.text) : null;
           if (!match) return block;
-          const bytes = await store.read(match[1]!);
-          return bytes ? { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: match[2]! } : { type: "text", text: "(image no longer available)" };
+          const data = await loadBase64(match[1]!);
+          return data ? { type: "image", data, mimeType: match[2]! } : { type: "text", text: "(image no longer available)" };
         }),
       );
       return { ...message, content };
@@ -422,7 +441,7 @@ export async function safeFetch(url: string, options: DownloadOptions & { trunca
         status: response.status,
         ok: response.ok,
         contentType: response.headers.get("content-type") ?? "",
-        bytes: Buffer.concat(chunks),
+        bytes: Buffer.concat(chunks, total),
         truncated,
       };
     }

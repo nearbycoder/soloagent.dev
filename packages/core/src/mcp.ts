@@ -156,7 +156,12 @@ export class McpManager {
     const connectionChanged =
       input.env !== undefined ||
       input.headers !== undefined ||
-      JSON.stringify({ ...current, name: "", envKeys: [], headerKeys: [] }) !== JSON.stringify({ ...next, name: "", envKeys: [], headerKeys: [] });
+      current.transport !== next.transport ||
+      current.command !== next.command ||
+      current.url !== next.url ||
+      current.enabled !== next.enabled ||
+      current.args.length !== next.args.length ||
+      current.args.some((arg, i) => arg !== next.args[i]);
     if (connectionChanged) void this.restart(id);
     else {
       if (next.name !== current.name && this.#live.get(id)?.client) this.#install(id);
@@ -240,9 +245,10 @@ export class McpManager {
 
   /** The extensions an agent's conversations select for its MCP servers. Unknown or offline servers select nothing. */
   extensionsFor(serverIds: readonly string[]): Extension[] {
-    return [...new Set(serverIds)]
-      .filter((id) => ID_PATTERN.test(id))
-      .map((id) => this.#registry.snapshot().extension(mcpExtensionName(id)) ?? defineExtension({ name: mcpExtensionName(id) }));
+    const ids = [...new Set(serverIds)].filter((id) => ID_PATTERN.test(id));
+    if (ids.length === 0) return [];
+    const snap = this.#registry.snapshot();
+    return ids.map((id) => snap.extension(mcpExtensionName(id)) ?? defineExtension({ name: mcpExtensionName(id) }));
   }
 
   #result(id: string): McpTestResult {

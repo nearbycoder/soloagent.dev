@@ -28,6 +28,7 @@ export const SERVER_LOCK = ".server.json";
 const DB_FILE = /\.(sqlite3?|db)$/;
 const DB_SIDECAR = /\.(sqlite3?|db)-(wal|shm|journal)$/;
 const TEMP_PREFIXES = [".backup-tmp-", ".restore-"];
+const ZERO_CHUNK = Buffer.alloc(64 * 1024);
 
 export type SecretInfo = { source: "env" | "file"; fingerprint: string };
 
@@ -218,8 +219,8 @@ function hashedFile(name: string, path: string, info: Stats, sums: string[]): Ta
       // unreadable or vanished mid-read: zero-filled below, still listed with its real hash
     }
     for (let missing = size - written; missing > 0; ) {
-      const n = Math.min(missing, 64 * 1024);
-      const zeros = Buffer.alloc(n);
+      const n = Math.min(missing, ZERO_CHUNK.length);
+      const zeros = n === ZERO_CHUNK.length ? ZERO_CHUNK : ZERO_CHUNK.subarray(0, n);
       hash.update(zeros);
       missing -= n;
       yield zeros;

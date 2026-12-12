@@ -34,6 +34,7 @@ export class ConnectorManager {
   #drivers = new Map<string, ConnectorDriver>();
   #status = new Map<string, { status: ConnectorStatus; detail?: string; identity?: string }>();
   #secretKeys = new Map<string, { raw: string | null; keys: Set<string> }>();
+  #parsedData = new Map<string, { raw: string; data: Data }>();
 
   constructor(db: Db, sealer: Sealer, events: ConnectorEvents) {
     this.#db = db;
@@ -125,6 +126,7 @@ export class ConnectorManager {
     this.#db.run("DELETE FROM connectors WHERE id = ?", id);
     this.#status.delete(id);
     this.#secretKeys.delete(id);
+    this.#parsedData.delete(id);
     this.#events.changed(connector, true);
   }
 
@@ -144,7 +146,8 @@ export class ConnectorManager {
       this.#setStatus(id, "stopped");
       return this.get(id);
     }
-    const missing = kindInfo(connector.kind)!.fields.filter((f) => !f.optional && !this.config(id)[f.key]);
+    const cfg = this.config(id);
+    const missing = kindInfo(connector.kind)!.fields.filter((f) => !f.optional && !cfg[f.key]);
     if (missing.length) {
       const row = this.#row(id);
       const unreadable = row?.secrets && Object.keys(this.#secrets(row)).length === 0 && row.secrets.length > 60;
@@ -158,7 +161,7 @@ export class ConnectorManager {
       return this.get(id);
     }
     this.#setStatus(id, "starting");
-    const driver = DRIVERS[connector.kind](this.config(id), {
+    const driver = DRIVERS[connector.kind](cfg, {
       receive: (message) => {
         const current = this.get(id);
         if (current) this.#events.inbound(current, message);
@@ -240,8 +243,16 @@ export class ConnectorManager {
     return keys;
   }
 
-  #public(row: Row): Connector {
+  #data(row: Row): Data {
+    const cached = this.#parsedData.get(row.id);
+    if (cached && cached.raw === row.data) return cached.data;
     const data = JSON.parse(row.data) as Data;
+    this.#parsedData.set(row.id, { raw: row.data, data });
+    return data;
+  }
+
+  #public(row: Row): Connector {
+    const data = this.#data(row);
     const info = kindInfo(row.kind);
     const secretKeys = this.#presentSecretKeys(row);
     const config: Record<string, string> = { ...data.config };

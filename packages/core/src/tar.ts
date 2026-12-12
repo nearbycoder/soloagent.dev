@@ -5,6 +5,7 @@
 
 const BLOCK = 512;
 const ZERO_BLOCK = Buffer.alloc(BLOCK);
+const ZERO_CHUNK = Buffer.alloc(64 * 1024);
 const MAX_OCTAL_SIZE = 8 ** 11 - 1;
 
 export type TarEntryInput =
@@ -71,13 +72,13 @@ export async function* writeTar(entries: AsyncIterable<TarEntryInput> | Iterable
       // The file shrank; fill with zeros so the archive stays well-formed.
       let missing = size - written;
       while (missing > 0) {
-        const n = Math.min(missing, 64 * 1024);
-        yield Buffer.alloc(n);
+        const n = Math.min(missing, ZERO_CHUNK.length);
+        yield n === ZERO_CHUNK.length ? ZERO_CHUNK : ZERO_CHUNK.subarray(0, n);
         missing -= n;
       }
     }
     const pad = (BLOCK - (size % BLOCK)) % BLOCK;
-    if (pad) yield Buffer.alloc(pad);
+    if (pad) yield ZERO_BLOCK.subarray(0, pad);
   }
   yield ZERO_BLOCK;
   yield ZERO_BLOCK;
@@ -86,7 +87,7 @@ export async function* writeTar(entries: AsyncIterable<TarEntryInput> | Iterable
 function* padded(body: Buffer): Generator<Buffer> {
   yield body;
   const pad = (BLOCK - (body.length % BLOCK)) % BLOCK;
-  if (pad) yield Buffer.alloc(pad);
+  if (pad) yield ZERO_BLOCK.subarray(0, pad);
 }
 
 function paxRecords(records: Record<string, string>): Buffer {
@@ -260,10 +261,13 @@ function parsePax(body: Buffer): Record<string, string> {
   return out;
 }
 
-/** Pulls exact byte counts out of an async chunk stream. */
+/** Pulls exact byte counts out of an async chunk stream without O(N²) concat churn. */
 class ByteReader {
   #source: AsyncIterator<Buffer | Uint8Array | string>;
-  #buffer: Buffer = Buffer.alloc(0);
+  #queue: Buffer[] = [];
+  #head = 0;
+  #offset = 0;
+  #length = 0;
   #done = false;
 
   constructor(source: AsyncIterator<Buffer | Uint8Array | string>) {
@@ -278,22 +282,59 @@ class ByteReader {
       return false;
     }
     const chunk = typeof next.value === "string" ? Buffer.from(next.value) : Buffer.from(next.value.buffer, next.value.byteOffset, next.value.byteLength);
-    this.#buffer = this.#buffer.length ? Buffer.concat([this.#buffer, chunk]) : chunk;
+    if (chunk.length > 0) {
+      this.#queue.push(chunk);
+      this.#length += chunk.length;
+    }
     return true;
   }
 
+  #compact() {
+    if (this.#head > 32 && this.#head * 2 >= this.#queue.length) {
+      this.#queue = this.#queue.slice(this.#head);
+      this.#head = 0;
+    }
+  }
+
   async take(n: number): Promise<Buffer> {
-    while (this.#buffer.length < n) if (!(await this.#pull())) throw new TarError("Corrupt archive: unexpected end of data");
-    const out = this.#buffer.subarray(0, n);
-    this.#buffer = this.#buffer.subarray(n);
+    if (n === 0) return Buffer.alloc(0);
+    while (this.#length < n) if (!(await this.#pull())) throw new TarError("Corrupt archive: unexpected end of data");
+    const first = this.#queue[this.#head]!;
+    const avail = first.length - this.#offset;
+    if (avail >= n) {
+      const out = first.subarray(this.#offset, this.#offset + n);
+      this.#offset += n;
+      this.#length -= n;
+      if (this.#offset === first.length) {
+        this.#head++;
+        this.#offset = 0;
+        this.#compact();
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let pos = 0;
+    while (pos < n) {
+      const buf = this.#queue[this.#head]!;
+      const takeNow = Math.min(n - pos, buf.length - this.#offset);
+      buf.copy(out, pos, this.#offset, this.#offset + takeNow);
+      pos += takeNow;
+      this.#offset += takeNow;
+      this.#length -= takeNow;
+      if (this.#offset === buf.length) {
+        this.#head++;
+        this.#offset = 0;
+      }
+    }
+    this.#compact();
     return out;
   }
 
   /** `n` bytes, or undefined at a clean end of stream. */
   async takeOrEnd(n: number): Promise<Buffer | undefined> {
-    while (this.#buffer.length < n) {
+    while (this.#length < n) {
       if (!(await this.#pull())) {
-        if (this.#buffer.length === 0) return undefined;
+        if (this.#length === 0) return undefined;
         throw new TarError("Corrupt archive: unexpected end of data");
       }
     }
@@ -301,17 +342,35 @@ class ByteReader {
   }
 
   async drain() {
-    this.#buffer = Buffer.alloc(0);
-    while (await this.#pull()) this.#buffer = Buffer.alloc(0);
+    this.#queue = [];
+    this.#head = 0;
+    this.#offset = 0;
+    this.#length = 0;
+    while (await this.#pull()) {
+      this.#queue = [];
+      this.#head = 0;
+      this.#offset = 0;
+      this.#length = 0;
+    }
   }
 
   async *chunks(n: number): AsyncGenerator<Buffer> {
     let left = n;
     while (left > 0) {
-      if (this.#buffer.length === 0 && !(await this.#pull())) throw new TarError("Corrupt archive: unexpected end of data");
-      const part = this.#buffer.subarray(0, Math.min(left, this.#buffer.length));
-      this.#buffer = this.#buffer.subarray(part.length);
-      left -= part.length;
+      while (this.#length === 0) {
+        if (!(await this.#pull())) throw new TarError("Corrupt archive: unexpected end of data");
+      }
+      const buf = this.#queue[this.#head]!;
+      const takeNow = Math.min(left, buf.length - this.#offset);
+      const part = buf.subarray(this.#offset, this.#offset + takeNow);
+      this.#offset += takeNow;
+      this.#length -= takeNow;
+      left -= takeNow;
+      if (this.#offset === buf.length) {
+        this.#head++;
+        this.#offset = 0;
+        this.#compact();
+      }
       yield part;
     }
   }

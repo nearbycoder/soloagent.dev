@@ -32,6 +32,7 @@ export function importAgents(host: AgentHost, input: { agents?: unknown; mode?: 
   const mode: AgentImportMode = input.mode === "skip-existing" ? "skip-existing" : "merge";
   if (input.mode !== undefined && input.mode !== "merge" && input.mode !== "skip-existing") throw new ImportError('mode must be "merge" or "skip-existing"');
   if (!Array.isArray(input.agents)) throw new ImportError("agents must be an array (the file from Export, or its agents list)");
+  if (input.agents.length > 200) throw new ImportError("At most 200 agents can be imported at once");
 
   // One entry per handle; the last one wins.
   const incoming = new Map<string, Record<string, unknown>>();
@@ -63,7 +64,7 @@ export function importAgents(host: AgentHost, input: { agents?: unknown; mode?: 
       continue;
     }
     const current = existing as unknown as Record<string, unknown>;
-    const fields = Object.keys(data).filter((key) => JSON.stringify(data[key]) !== JSON.stringify(current[key]));
+    const fields = Object.keys(data).filter((key) => data[key] !== current[key] && JSON.stringify(data[key]) !== JSON.stringify(current[key]));
     items.push({ handle, name: existing.name, action: fields.length ? "update" : "unchanged", fields });
     if (options.dryRun || fields.length === 0) continue;
     written.push(host.updateAgent(existing.id, Object.fromEntries(fields.map((key) => [key, data[key]])) as Partial<AgentInput>));
