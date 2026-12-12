@@ -146,8 +146,10 @@
       },
       { rootMargin: "0px 0px -6% 0px", threshold: 0.06 },
     );
-    for (const el of revealables) {
-      if (el.getBoundingClientRect().top < innerHeight * 0.94) continue;
+    // Batch layout reads before DOM writes to prevent forced synchronous reflows.
+    const cutoff = innerHeight * 0.94;
+    const belowFold = revealables.filter((el) => el.getBoundingClientRect().top >= cutoff);
+    for (const el of belowFold) {
       const siblings = [...el.parentElement.children].filter((c) => c.hasAttribute("data-reveal"));
       el.style.transitionDelay = `${(siblings.indexOf(el) % 3) * 80}ms`;
       el.classList.add("pre");
@@ -195,10 +197,21 @@
     };
     tokenize(answer);
 
-    // Time only advances while the run is on screen and the tab is visible.
+    // Time only advances while the run is on screen and the tab is visible — zero wakeups while paused.
     let visible = false;
     let elapsed = 0;
     let clockOn = false;
+    let wake = null;
+    const isActive = () => visible && !document.hidden;
+    const notifyActive = () => {
+      if (isActive() && wake) {
+        const fn = wake;
+        wake = null;
+        fn();
+      }
+    };
+    document.addEventListener("visibilitychange", notifyActive);
+    const waitUntilActive = () => (isActive() ? Promise.resolve() : new Promise((r) => (wake = r)));
     const tick = (ms) => {
       if (clockOn) elapsed += ms;
       clock.textContent = `${(elapsed / 1000).toFixed(1)}s`;
@@ -206,9 +219,10 @@
     const sleep = async (ms) => {
       let left = ms;
       while (left > 0) {
+        await waitUntilActive();
         const step = Math.min(left, 50);
         await new Promise((r) => setTimeout(r, step));
-        if (visible && !document.hidden) {
+        if (isActive()) {
           left -= step;
           tick(step);
         }
@@ -295,7 +309,13 @@
     run.classList.add("anim");
     reset();
     if ("IntersectionObserver" in window) {
-      new IntersectionObserver((entries) => (visible = entries.some((e) => e.isIntersecting)), { threshold: 0.2 }).observe(run);
+      new IntersectionObserver(
+        (entries) => {
+          visible = entries.some((e) => e.isIntersecting);
+          notifyActive();
+        },
+        { threshold: 0.2 },
+      ).observe(run);
     } else {
       visible = true;
     }

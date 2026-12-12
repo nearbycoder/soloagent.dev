@@ -48,12 +48,27 @@ test("HTTP hardening: security headers, Cache-Control, body limits, token thrott
     assert.equal(me.status, 200);
     assert.equal(me.headers.get("cache-control"), "no-store");
 
-    // Stored files keep immutable caching and sandboxed CSP.
+    // Stored files keep immutable caching, ETag 304 revalidation, and sandboxed CSP.
     const ref = solo.files.put(Buffer.from("hello"), { name: "hello.txt", mimeType: "text/plain" });
     const fileRes = await app.request(`/api/files/${ref.sha256}`, { headers: { authorization: "Bearer admin-secret" } });
     assert.equal(fileRes.status, 200);
     assert.match(fileRes.headers.get("cache-control") ?? "", /immutable/);
     assert.equal(fileRes.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+    const etag = fileRes.headers.get("etag");
+    assert.equal(etag, `"${ref.sha256}"`);
+    const notModified = await app.request(`/api/files/${ref.sha256}`, {
+      headers: { authorization: "Bearer admin-secret", "if-none-match": etag! },
+    });
+    assert.equal(notModified.status, 304);
+
+    // Malformed JSON bodies return clean 400 Invalid JSON body.
+    const badJson = await app.request("/api/agents", {
+      method: "POST",
+      headers: { authorization: "Bearer admin-secret", "content-type": "application/json" },
+      body: "{not-json",
+    });
+    assert.equal(badJson.status, 400);
+    assert.match(((await badJson.json()) as { error: string }).error, /Invalid JSON/i);
 
     // Body limit: /api/session caps at 16 KiB.
     const bigSession = await app.request("/api/session", {

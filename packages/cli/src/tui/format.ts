@@ -1,6 +1,10 @@
 /** Pure formatting helpers shared by the TUI and the print-mode commands. No terminal dependencies. */
 import type { Message, Source, Usage } from "@soloagent/client";
 
+const fmtShortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const fmtClock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const RE_WS = /\s+/g;
+
 export function relTime(at: number, now = Date.now()): string {
   const s = Math.max(0, Math.round((now - at) / 1000));
   if (s < 45) return "now";
@@ -10,15 +14,15 @@ export function relTime(at: number, now = Date.now()): string {
   if (h < 24) return `${h}h`;
   const d = Math.round(h / 24);
   if (d < 7) return `${d}d`;
-  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return fmtShortDate.format(at);
 }
 
 export function clock(at: number): string {
   const d = new Date(at);
   const today = new Date();
-  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  if (d.toDateString() === today.toDateString()) return time;
-  return `${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${time}`;
+  const time = fmtClock.format(d);
+  if (d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate()) return time;
+  return `${fmtShortDate.format(d)} ${time}`;
 }
 
 export function compact(n: number): string {
@@ -72,11 +76,12 @@ export function sourceIcon(source: Source): string {
 
 /** Collapse whitespace so a value fits on one line. */
 export function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return text.replace(RE_WS, " ").trim();
 }
 
 export function clip(text: string, max: number): string {
   if (max <= 0) return "";
+  if (text.length <= max) return text;
   const chars = [...text];
   return chars.length <= max ? text : `${chars.slice(0, Math.max(0, max - 1)).join("")}…`;
 }
@@ -118,5 +123,16 @@ export function totalUsage(messages: readonly Message[]): Usage & { lastContext:
 }
 
 export function words(text: string): number {
-  return text.split(/\s+/).filter(Boolean).length;
+  let count = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const space = code === 32 || (code >= 9 && code <= 13) || code === 160;
+    if (space) inWord = false;
+    else if (!inWord) {
+      inWord = true;
+      count++;
+    }
+  }
+  return count;
 }

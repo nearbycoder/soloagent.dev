@@ -14,6 +14,7 @@ import {
   htmlToText,
   importAgents,
   isPrivateAddress,
+  readTar,
   safeFetch,
   toTelegramHtml,
   writeTar,
@@ -21,6 +22,9 @@ import {
 } from "../src/index.ts";
 import { Db } from "../src/db.ts";
 import { Sealer } from "../src/secrets.ts";
+import { listAllows, startOfUtcDay, verifyPassword } from "../src/team.ts";
+import { nextRun, parseCron, wallTime, zonedInstant } from "../src/cron.ts";
+import { SoloApiError, SoloClient } from "@soloagent/client";
 import { listen } from "./fakes/http.ts";
 
 async function writeTarGz(filePath: string, entries: TarEntryInput[]) {
@@ -245,14 +249,35 @@ test("Db: applies SQLite pragmas, prepared-statement caching, and 060_indexes mi
     const busy = db.get<{ timeout: number }>("PRAGMA busy_timeout");
     assert.ok((busy?.timeout ?? 0) >= 5000);
     const indexes = new Set(db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'").map((r) => r.name));
-    for (const expected of ["admissions_at", "activity_type_at", "threads_agent_updated", "threads_source_updated", "schedules_at"]) {
+    for (const expected of [
+      "admissions_at",
+      "activity_type_at",
+      "threads_agent_updated",
+      "threads_source_updated",
+      "schedules_at",
+      "sessions_expires",
+      "approvals_status_thread",
+      "automations_enabled_next",
+      "memories_agent_id_desc",
+    ]) {
       assert.ok(indexes.has(expected), `missing index ${expected}`);
     }
-    // Exercise statement cache across repeated queries.
+    // Exercise statement cache and transactional rollback/commit.
     for (let i = 0; i < 20; i++) {
       db.setSetting("k", `v${i}`);
       assert.equal(db.setting("k"), `v${i}`);
     }
+    assert.throws(() => {
+      db.transaction(() => {
+        db.setSetting("tx_test", "should-rollback");
+        throw new Error("abort");
+      });
+    }, /abort/);
+    assert.equal(db.setting("tx_test"), undefined);
+    db.transaction(() => {
+      db.setSetting("tx_test", "committed");
+    });
+    assert.equal(db.setting("tx_test"), "committed");
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -279,4 +304,55 @@ test("htmlToText, toTelegramHtml, and importAgents harden entity decoding, escap
     await solo.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("ByteReader tar streaming handles fragmented 1-byte chunks without corruption", async () => {
+  const payload = Buffer.from("hello world ".repeat(100));
+  const rawChunks: Buffer[] = [];
+  for await (const chunk of writeTar([{ type: "file", name: "nested/file.txt", size: payload.length, body: payload }])) {
+    rawChunks.push(chunk);
+  }
+  const full = Buffer.concat(rawChunks);
+  async function* tinyChunks() {
+    for (let i = 0; i < full.length; i += 7) yield full.subarray(i, i + 7);
+  }
+  const seen: { name: string; body: Buffer }[] = [];
+  for await (const entry of readTar(tinyChunks())) {
+    const parts: Buffer[] = [];
+    for await (const c of entry.body) parts.push(c);
+    seen.push({ name: entry.name, body: Buffer.concat(parts) });
+  }
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.name, "nested/file.txt");
+  assert.deepEqual(seen[0]!.body, payload);
+});
+
+test("team & cron optimizations: scrypt bounds, UTC fast-path, listAllows, and SoloClient HTML error handling", async () => {
+  // Reject malformed / DoS scrypt parameters.
+  assert.equal(await verifyPassword("secret", "scrypt$99999999$8$1$AAAA$BBBBBBBBBBBBBBBBBBBBBBBB"), false);
+  assert.equal(await verifyPassword("secret", "scrypt$16385$8$1$AAAA$BBBBBBBBBBBBBBBBBBBBBBBB"), false);
+
+  // startOfUtcDay integer math matches Date UTC midnight.
+  const sample = Date.UTC(2026, 5, 15, 13, 45, 30, 500);
+  assert.equal(startOfUtcDay(sample), Date.UTC(2026, 5, 15, 0, 0, 0, 0));
+
+  // listAllows works for both small (<=4) and large (>4) lists.
+  assert.equal(listAllows(["@Alice", "bob"], "alice"), true);
+  assert.equal(listAllows(["@Alice", "bob"], "charlie"), false);
+  assert.equal(listAllows(["u1", "u2", "u3", "u4", "u5", "@Alice"], "ALICE"), true);
+
+  // Cron UTC fast path and cached parseCron match expected timestamps.
+  const cron = parseCron("30 9 * * 1-5");
+  assert.equal(parseCron("30 9 * * 1-5"), cron); // cache hit
+  const w = wallTime(Date.UTC(2026, 10, 2, 9, 30, 15), "UTC");
+  assert.deepEqual(w, { year: 2026, month: 11, day: 2, hour: 9, minute: 30, second: 15 });
+  assert.equal(zonedInstant({ year: 2026, month: 11, day: 2, hour: 9, minute: 30 }, "UTC"), Date.UTC(2026, 10, 2, 9, 30));
+  assert.equal(nextRun(cron, "UTC", Date.UTC(2026, 10, 2, 9, 0)), Date.UTC(2026, 10, 2, 9, 30));
+
+  // SoloClient.request turns non-JSON 502 HTML gateway pages into SoloApiError instead of SyntaxError.
+  const client = new SoloClient({
+    baseUrl: "http://solo.test",
+    fetch: async () => new Response("<html><body>502 Bad Gateway</body></html>", { status: 502, statusText: "Bad Gateway" }),
+  });
+  await assert.rejects(() => client.me(), (err: unknown) => err instanceof SoloApiError && err.status === 502);
 });
