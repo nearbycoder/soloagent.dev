@@ -20,7 +20,10 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     if (closing) process.exit(1);
     closing = true;
     console.log("\n  shutting down — durable work resumes on next start");
+    const forceExit = setTimeout(() => process.exit(0), 10_000);
+    forceExit.unref?.();
     await server.close().catch(() => {});
+    clearTimeout(forceExit);
     process.exit(0);
   });
 }

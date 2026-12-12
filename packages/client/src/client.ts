@@ -92,7 +92,7 @@ export class SoloClient {
     this.#WebSocket = options.WebSocket ?? (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
   }
 
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async request<T>(method: string, path: string, body?: unknown, options?: { signal?: AbortSignal }): Promise<T> {
     const headers: Record<string, string> = {};
     if (body !== undefined) headers["content-type"] = "application/json";
     if (this.token) headers.authorization = `Bearer ${this.token}`;
@@ -101,9 +101,18 @@ export class SoloClient {
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "include",
+      signal: options?.signal,
     });
     const text = await response.text();
-    const data = text ? (JSON.parse(text) as unknown) : undefined;
+    let data: unknown;
+    if (text) {
+      try {
+        data = JSON.parse(text) as unknown;
+      } catch {
+        if (!response.ok) throw new SoloApiError(response.status, `${response.status} ${response.statusText || "Request failed"}`);
+        throw new SoloApiError(response.status, "Unexpected non-JSON response from server");
+      }
+    }
     if (!response.ok) {
       const message = (data as { error?: string } | undefined)?.error ?? `${response.status} ${response.statusText}`;
       throw new SoloApiError(response.status, message);
@@ -413,7 +422,7 @@ export class SoloClient {
   }
 }
 
-/** A reconnecting WebSocket that remembers its subscriptions. */
+/** A reconnecting WebSocket that remembers and ref-counts its subscriptions. */
 export class SoloStream {
   #url: string;
   #WebSocket: typeof WebSocket;
@@ -421,8 +430,8 @@ export class SoloStream {
   #listeners = new Set<Listener>();
   #statusListeners = new Set<(connected: boolean) => void>();
   #endedListeners = new Set<() => void>();
-  #threads = new Set<string>();
-  #tasks = false;
+  #threads = new Map<string, number>();
+  #taskRefs = 0;
   #closed = false;
   #retry = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -437,13 +446,19 @@ export class SoloStream {
 
   #open() {
     if (this.#closed) return;
+    if (this.#timer) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
     const socket = new this.#WebSocket(this.#url);
     this.#socket = socket;
     socket.onopen = () => {
+      if (this.#socket !== socket) return;
       this.#retry = 0;
       this.#setConnected(true);
-      for (const threadId of this.#threads) this.#send({ type: "subscribe", threadId });
-      if (this.#tasks) this.#send({ type: "tasks.subscribe" });
+      for (const threadId of this.#threads.keys()) this.#send({ type: "subscribe", threadId });
+      if (this.#taskRefs > 0) this.#send({ type: "tasks.subscribe" });
+      if (this.#ping) clearInterval(this.#ping);
       this.#ping = setInterval(() => this.#send({ type: "ping" }), 25_000);
     };
     socket.onmessage = (message) => {
@@ -453,27 +468,51 @@ export class SoloStream {
       } catch {
         return;
       }
-      for (const listener of this.#listeners) listener(event);
+      for (const listener of this.#listeners) {
+        try {
+          listener(event);
+        } catch {
+          // isolate subscriber failures
+        }
+      }
     };
     socket.onclose = (event) => {
-      if (this.#ping) clearInterval(this.#ping);
+      if (this.#socket !== socket) return;
+      if (this.#ping) {
+        clearInterval(this.#ping);
+        this.#ping = undefined;
+      }
       this.#setConnected(false);
       if (this.#closed) return;
       // 4401: the server ended this credential's access. Retrying with it can't work.
       if (event.code === 4401) {
         this.#closed = true;
-        for (const listener of this.#endedListeners) listener();
+        for (const listener of this.#endedListeners) {
+          try {
+            listener();
+          } catch {
+            // isolate subscriber failures
+          }
+        }
         return;
       }
-      const delay = Math.min(10_000, 500 * 2 ** this.#retry++);
-      this.#timer = setTimeout(() => this.#open(), delay);
+      const base = Math.min(10_000, 500 * 2 ** Math.min(this.#retry++, 6));
+      const jitter = Math.round(base * (0.8 + Math.random() * 0.4));
+      this.#timer = setTimeout(() => this.#open(), jitter);
     };
     socket.onerror = () => socket.close();
   }
 
   #setConnected(connected: boolean) {
+    if (this.connected === connected) return;
     this.connected = connected;
-    for (const listener of this.#statusListeners) listener(connected);
+    for (const listener of this.#statusListeners) {
+      try {
+        listener(connected);
+      } catch {
+        // isolate subscriber failures
+      }
+    }
   }
 
   #send(event: ClientEvent) {
@@ -498,27 +537,46 @@ export class SoloStream {
 
   /** Receive `thread.snapshot`, `thread.messages`, and `thread.live` for one thread. */
   subscribe(threadId: string): () => void {
-    this.#threads.add(threadId);
-    this.#send({ type: "subscribe", threadId });
+    const count = this.#threads.get(threadId) ?? 0;
+    this.#threads.set(threadId, count + 1);
+    if (count === 0) this.#send({ type: "subscribe", threadId });
+    let active = true;
     return () => {
-      this.#threads.delete(threadId);
-      this.#send({ type: "unsubscribe", threadId });
+      if (!active) return;
+      active = false;
+      const next = (this.#threads.get(threadId) ?? 1) - 1;
+      if (next <= 0) {
+        this.#threads.delete(threadId);
+        this.#send({ type: "unsubscribe", threadId });
+      } else {
+        this.#threads.set(threadId, next);
+      }
     };
   }
 
   subscribeTasks(): () => void {
-    this.#tasks = true;
-    this.#send({ type: "tasks.subscribe" });
+    if (this.#taskRefs++ === 0) this.#send({ type: "tasks.subscribe" });
+    let active = true;
     return () => {
-      this.#tasks = false;
-      this.#send({ type: "tasks.unsubscribe" });
+      if (!active) return;
+      active = false;
+      if (--this.#taskRefs <= 0) {
+        this.#taskRefs = 0;
+        this.#send({ type: "tasks.unsubscribe" });
+      }
     };
   }
 
   close() {
     this.#closed = true;
-    if (this.#timer) clearTimeout(this.#timer);
-    if (this.#ping) clearInterval(this.#ping);
+    if (this.#timer) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    if (this.#ping) {
+      clearInterval(this.#ping);
+      this.#ping = undefined;
+    }
     this.#socket?.close();
   }
 }

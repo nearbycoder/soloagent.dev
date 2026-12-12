@@ -24,17 +24,35 @@ export function applyThreadEvent(state: ThreadState, threadId: string, event: Se
         live: event.snapshot.live,
       };
     case "thread.messages": {
-      if (event.threadId !== threadId) return state;
-      const known = new Set(state.messages.map((m) => m.id));
-      const fresh = event.messages.filter((m) => !known.has(m.id));
+      if (event.threadId !== threadId || event.messages.length === 0) return state;
+      const existing = state.messages;
+      let fresh: Message[];
+      if (event.messages.length <= 4) {
+        fresh = [];
+        for (let i = 0; i < event.messages.length; i++) {
+          const incoming = event.messages[i]!;
+          let dup = false;
+          for (let j = existing.length - 1; j >= 0; j--) {
+            if (existing[j]!.id === incoming.id) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) fresh.push(incoming);
+        }
+      } else {
+        const known = new Set<string>();
+        for (let i = 0; i < existing.length; i++) known.add(existing[i]!.id);
+        fresh = event.messages.filter((m) => !known.has(m.id));
+      }
       if (fresh.length === 0) return state;
-      return { ...state, messages: [...state.messages, ...fresh] };
+      return { ...state, messages: [...existing, ...fresh] };
     }
     case "thread.live":
       if (event.threadId !== threadId) return state;
       return { ...state, live: event.live };
     case "thread.updated":
-      if (event.thread.id !== threadId) return state;
+      if (event.thread.id !== threadId || state.thread === event.thread) return state;
       return { ...state, thread: event.thread };
     default:
       return state;

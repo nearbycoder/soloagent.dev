@@ -14,13 +14,18 @@ export type AuthEnv = { Variables: { actor: Actor } };
 
 export const COOKIE = "solo_session";
 
+let cachedExpected: { raw: string; digest: Buffer } | undefined;
+
 function sha256(value: string): Buffer {
   return createHash("sha256").update(value).digest();
 }
 
 export function tokenMatches(expected: string, given: string | undefined): boolean {
   if (!given || !expected) return false;
-  return timingSafeEqual(sha256(expected), sha256(given));
+  if (!cachedExpected || cachedExpected.raw !== expected) {
+    cachedExpected = { raw: expected, digest: sha256(expected) };
+  }
+  return timingSafeEqual(cachedExpected.digest, sha256(given));
 }
 
 /** A bearer token or the session cookie. Query-string tokens are accepted only on the WebSocket upgrade. */
@@ -74,8 +79,12 @@ export class LoginThrottle {
     this.maxEntries = maxEntries;
   }
 
+  #key(key: string): string {
+    return key.slice(0, 128).toLowerCase();
+  }
+
   blocked(key: string): boolean {
-    const k = key.toLowerCase();
+    const k = this.#key(key);
     const entry = this.#failures.get(k);
     if (!entry) return false;
     if (Date.now() - entry.first > this.windowMs) {
@@ -86,7 +95,7 @@ export class LoginThrottle {
   }
 
   fail(key: string) {
-    const k = key.toLowerCase();
+    const k = this.#key(key);
     const now = Date.now();
     const entry = this.#failures.get(k);
     if (!entry || now - entry.first > this.windowMs) {
@@ -98,7 +107,7 @@ export class LoginThrottle {
   }
 
   clear(key: string) {
-    this.#failures.delete(key.toLowerCase());
+    this.#failures.delete(this.#key(key));
   }
 
   #prune(now: number) {

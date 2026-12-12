@@ -8,11 +8,16 @@ export const RELEASES_URL = "https://github.com/nearbycoder/soloagent.dev/releas
 
 export type SemVer = { major: number; minor: number; patch: number; prerelease: (string | number)[] };
 
+const RE_SEMVER = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const RE_DIGITS = /^\d+$/;
+
 /** Parse "1.2.3", "v1.2.3", or "1.2.3-beta.1+build". Returns undefined for anything else. */
 export function parseSemver(input: string): SemVer | undefined {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(input.trim());
+  const trimmed = input.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) return undefined;
+  const match = RE_SEMVER.exec(trimmed);
   if (!match) return undefined;
-  const prerelease = match[4] ? match[4].split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id)) : [];
+  const prerelease = match[4] ? match[4].split(".").map((id) => (RE_DIGITS.test(id) ? Number(id) : id)) : [];
   return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), prerelease };
 }
 

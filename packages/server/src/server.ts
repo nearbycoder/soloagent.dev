@@ -67,19 +67,23 @@ export async function startServer(options: StartOptions): Promise<RunningServer>
   const server = await new Promise<Server>((resolveServer) => {
     const s = serve({ fetch: app.fetch, port, hostname: host }, () => resolveServer(s as Server)) as Server;
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  server.requestTimeout = 300_000;
   const address = server.address();
   const actualPort = typeof address === "object" && address ? address.port : port;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   wss.on("error", () => {});
   const clients = new Set<WsClient>();
+  const helloPayload = JSON.stringify({ type: "hello", version: VERSION } satisfies ServerEvent);
 
   const onBroadcast = (event: ServerEvent) => {
     if (!BROADCAST.has(event.type) || clients.size === 0) return;
     const adminOnlyEvent = ADMIN_EVENTS.has(event.type);
     let payload: string | undefined;
     for (const client of clients) {
-      if (client.ws.readyState !== client.ws.OPEN) continue;
+      if (client.ws.readyState !== client.ws.OPEN || client.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) continue;
       if (adminOnlyEvent && client.role() !== "admin") continue;
       payload ??= JSON.stringify(event);
       client.ws.send(payload);
@@ -104,7 +108,13 @@ export async function startServer(options: StartOptions): Promise<RunningServer>
   heartbeat.unref?.();
 
   server.on("upgrade", (request: IncomingMessage, socket, head) => {
-    const url = new URL(request.url ?? "/", "http://localhost");
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", "http://localhost");
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      return socket.destroy();
+    }
     if (url.pathname !== "/api/ws") return socket.destroy();
     const queryToken = url.searchParams.get("token");
     const cookie = /(?:^|;\s*)solo_session=([^;]+)/.exec(request.headers.cookie ?? "")?.[1];
@@ -118,7 +128,7 @@ export async function startServer(options: StartOptions): Promise<RunningServer>
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       return socket.destroy();
     }
-    wss.handleUpgrade(request, socket, head, (ws) => attach(solo, clients, ws, actor, token));
+    wss.handleUpgrade(request, socket, head, (ws) => attach(solo, clients, ws, actor, token, helloPayload));
   });
 
   const url = `http://${host === "0.0.0.0" ? "localhost" : host}:${actualPort}`;
@@ -146,6 +156,7 @@ export async function startServer(options: StartOptions): Promise<RunningServer>
       stopBackups();
       rmSync(lock, { force: true });
       for (const client of wss.clients) client.close();
+      server.closeIdleConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
       await solo.close();
     },
@@ -175,6 +186,7 @@ export const WS_SESSION_ENDED = 4401;
 export const WS_ACCESS_CHANGED = 4000;
 
 const MAX_SUBSCRIPTIONS = 50;
+const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 type WsClient = {
@@ -228,10 +240,11 @@ function isAllowedOrigin(request: IncomingMessage): boolean {
   return false;
 }
 
-function attach(solo: SoloAgent, clients: Set<WsClient>, ws: WebSocket, initialActor: Actor, credential: string | undefined) {
+function attach(solo: SoloAgent, clients: Set<WsClient>, ws: WebSocket, initialActor: Actor, credential: string | undefined, helloPayload: string) {
   let actor = initialActor;
+  let closed = false;
   const send = (event: ServerEvent) => {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event));
+    if (ws.readyState === ws.OPEN && ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES) ws.send(JSON.stringify(event));
   };
   const subscriptions = new Map<string, Promise<() => void>>();
   let tasks: Promise<() => void> | undefined;
@@ -253,7 +266,7 @@ function attach(solo: SoloAgent, clients: Set<WsClient>, ws: WebSocket, initialA
   ws.on("pong", () => {
     client.alive = true;
   });
-  send({ type: "hello", version: VERSION });
+  if (ws.readyState === ws.OPEN) ws.send(helloPayload);
 
   ws.on("message", async (raw) => {
     client.alive = true;
@@ -271,8 +284,15 @@ function attach(solo: SoloAgent, clients: Set<WsClient>, ws: WebSocket, initialA
           if (subscriptions.has(message.threadId) || subscriptions.size >= MAX_SUBSCRIPTIONS) return;
           const threadId = message.threadId;
           const subscription = (async () => {
-            send({ type: "thread.snapshot", snapshot: await solo.snapshot(threadId) });
-            return solo.watch(threadId, send);
+            const snapshot = await solo.snapshot(threadId);
+            if (closed || !subscriptions.has(threadId)) return () => {};
+            send({ type: "thread.snapshot", snapshot });
+            const unwatch = await solo.watch(threadId, send);
+            if (closed || !subscriptions.has(threadId)) {
+              unwatch();
+              return () => {};
+            }
+            return unwatch;
           })();
           subscriptions.set(threadId, subscription);
           subscription.catch(() => subscriptions.delete(threadId));
@@ -301,8 +321,13 @@ function attach(solo: SoloAgent, clients: Set<WsClient>, ws: WebSocket, initialA
   });
 
   ws.on("close", async () => {
+    closed = true;
     clients.delete(client);
-    for (const subscription of subscriptions.values()) (await subscription.catch(() => undefined))?.();
-    (await tasks)?.();
+    const pending = [...subscriptions.values()];
+    subscriptions.clear();
+    for (const subscription of pending) (await subscription.catch(() => undefined))?.();
+    const pendingTasks = tasks;
+    tasks = undefined;
+    (await pendingTasks?.catch(() => undefined))?.();
   });
 }
