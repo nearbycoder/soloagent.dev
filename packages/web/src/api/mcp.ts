@@ -26,11 +26,26 @@ export function loadMcpServers(force = false): Promise<void> {
   return loading;
 }
 
+function upsert(server: McpServer) {
+  if (!servers) return;
+  const i = servers.findIndex((s) => s.id === server.id);
+  set(i === -1 ? [...servers, server] : servers.map((s) => (s.id === server.id ? server : s)));
+}
+
 export const mcpLocal = {
+  /**
+   * Optimistic update from a REST response. Live status and tools are owned by the WebSocket stream:
+   * a fast connect can deliver `mcp.updated` ("connected", tools) before the POST/PATCH response finishes
+   * returning its initial "connecting" snapshot, so never downgrade live state back to "connecting".
+   */
   server(server: McpServer) {
     if (!servers) return;
-    const i = servers.findIndex((s) => s.id === server.id);
-    set(i === -1 ? [...servers, server] : servers.map((s) => (s.id === server.id ? server : s)));
+    const known = servers.find((s) => s.id === server.id);
+    const merged =
+      known && server.status === "connecting" && known.status !== "connecting"
+        ? { ...server, status: known.status, statusDetail: known.statusDetail, tools: known.tools, serverInfo: known.serverInfo, connectedAt: known.connectedAt }
+        : server;
+    upsert(merged);
   },
   deleted(id: string) {
     if (servers) set(servers.filter((s) => s.id !== id));
@@ -45,7 +60,7 @@ export function useMcpServers(): McpServer[] | null {
   useEffect(() => {
     if (!stream) return;
     const offEvents = stream.on((event) => {
-      if (event.type === "mcp.updated") mcpLocal.server(event.server);
+      if (event.type === "mcp.updated") upsert(event.server);
       if (event.type === "mcp.deleted") mcpLocal.deleted(event.serverId);
     });
     // Catch up after a reconnect.
