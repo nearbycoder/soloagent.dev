@@ -294,7 +294,7 @@ export function createSkills(host: SkillHost) {
         await runtime.commit(async (tx) => {
           if (handle) {
             const text = `⏰ Scheduled reminder: ${task.input.text}`;
-            await handle.submit(tx, {
+            await handle.admit(tx, {
               type: "input",
               content: `[scheduled reminder you set earlier] ${task.input.text}\nDeliver it now, addressed to whoever asked for it.`,
               requestId: `reminder:${task.id}`,

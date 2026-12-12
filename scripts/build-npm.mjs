@@ -32,6 +32,8 @@ await build({
   format: "esm",
   target: "node22",
   packages: "external",
+  minifySyntax: true,
+  treeShaking: true,
   // Workspace packages are bundled; everything else resolves from node_modules at runtime.
   plugins: [
     {

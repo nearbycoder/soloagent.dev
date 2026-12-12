@@ -10,6 +10,9 @@ site
 .env*
 assets
 docs
+.shots
+e2e
+packages/*/test
 .github
 *.md
 !README.md
