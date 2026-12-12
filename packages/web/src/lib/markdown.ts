@@ -30,7 +30,9 @@ hljs.registerLanguage("xml", xml);
 hljs.registerLanguage("yaml", yaml);
 const aliases: Record<string, string> = { sh: "bash", shell: "bash", zsh: "bash", console: "bash", js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript", py: "python", yml: "yaml", html: "xml", svg: "xml", md: "markdown", rs: "rust" };
 
-const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const HTML_ESCAPE: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+const escapeHtml = (s: string) => s.replace(/[&<>"]/g, (c) => HTML_ESCAPE[c]!);
+const MAX_HIGHLIGHT_CHARS = 50_000;
 
 const COPY_ICON =
   '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
@@ -42,7 +44,7 @@ marked.use({
       const raw = (lang ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
       const language = aliases[raw] ?? raw;
       let body: string;
-      if (language && hljs.getLanguage(language)) {
+      if (language && text.length <= MAX_HIGHLIGHT_CHARS && hljs.getLanguage(language)) {
         body = hljs.highlight(text, { language, ignoreIllegals: true }).value;
       } else {
         body = escapeHtml(text);
@@ -76,8 +78,15 @@ const SANITIZE_CONFIG = {
 /** Markdown → sanitized HTML, with highlighted code blocks that carry a copy button. */
 export function renderMarkdown(source: string, options: { cache?: boolean } = {}): string {
   const useCache = options.cache !== false;
-  const hit = useCache ? cache.get(source) : undefined;
-  if (hit !== undefined) return hit;
+  if (useCache) {
+    const hit = cache.get(source);
+    if (hit !== undefined) {
+      // Refresh recency for true LRU eviction.
+      cache.delete(source);
+      cache.set(source, hit);
+      return hit;
+    }
+  }
   const html = DOMPurify.sanitize(marked.parse(source, { async: false }) as string, SANITIZE_CONFIG);
   if (useCache && source.length < 20_000) {
     cache.set(source, html);

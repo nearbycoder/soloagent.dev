@@ -8,9 +8,9 @@ export function setUnauthorizedHandler(handler: () => void) {
 }
 
 class AppClient extends SoloClient {
-  override async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  override async request<T>(method: string, path: string, body?: unknown, options?: { signal?: AbortSignal }): Promise<T> {
     try {
-      return await super.request<T>(method, path, body);
+      return await super.request<T>(method, path, body, options);
     } catch (error) {
       if (error instanceof SoloApiError && error.status === 401 && path !== "/session") onUnauthorized();
       throw error;

@@ -55,7 +55,14 @@ function addressed(query: string, agents: Agent[]): { agent: Agent | undefined; 
   return { agent: agents.find((a) => a.isDefault) ?? agents[0], text: query.trim() };
 }
 
+type IndexedItem = Item & { lowerLabel: string; lowerHaystack: string };
+
 export function CommandPalette({ open, onClose, onSignOut }: { open: boolean; onClose: () => void; onSignOut: () => void }) {
+  if (!open) return null;
+  return <CommandPaletteDialog onClose={onClose} onSignOut={onSignOut} />;
+}
+
+function CommandPaletteDialog({ onClose, onSignOut }: { onClose: () => void; onSignOut: () => void }) {
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
@@ -65,14 +72,11 @@ export function CommandPalette({ open, onClose, onSignOut }: { open: boolean; on
   const isAdmin = useIsAdmin();
 
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setIndex(0);
-      requestAnimationFrame(() => input.current?.focus());
-    }
-  }, [open]);
+    const raf = requestAnimationFrame(() => input.current?.focus());
+    return () => cancelAnimationFrame(raf);
+  }, []);
 
-  const items = useMemo<Item[]>(() => {
+  const items = useMemo<IndexedItem[]>(() => {
     const go = (path: string) => () => navigate(path);
     const pages: Item[] = [
       { id: "p-overview", group: "Go to", label: "Overview", icon: <LayoutDashboard />, run: go("/"), keywords: "home dashboard mission control" },
@@ -118,7 +122,11 @@ export function CommandPalette({ open, onClose, onSignOut }: { open: boolean; on
       { id: "x-theme", group: "Actions", label: "Toggle light / dark theme", icon: <Moon />, run: toggleTheme, keywords: "appearance mode" },
       { id: "x-out", group: "Actions", label: "Sign out", icon: <LogOut />, run: onSignOut, keywords: "logout" },
     ];
-    return [...pages.filter((p) => isAdmin || !ADMIN_PAGES.has(p.id)), ...chats, ...recent, ...actions];
+    const all: Item[] = [...pages.filter((p) => isAdmin || !ADMIN_PAGES.has(p.id)), ...chats, ...recent, ...actions];
+    return all.map((item) => {
+      const lowerLabel = (item.text ?? (typeof item.label === "string" ? item.label : "")).toLowerCase();
+      return { ...item, lowerLabel, lowerHaystack: `${lowerLabel} ${item.keywords ?? ""}`.toLowerCase() };
+    });
   }, [agents, threads, onSignOut, isAdmin]);
 
   const results = useMemo(() => {
@@ -129,16 +137,21 @@ export function CommandPalette({ open, onClose, onSignOut }: { open: boolean; on
       return items.filter((item) => item.group !== "Threads" || threadCount++ < 6);
     }
     const terms = q.split(/\s+/);
-    const scored = items
-      .map((item) => {
-        const label = (item.text ?? (typeof item.label === "string" ? item.label : "")).toLowerCase();
-        const hay = `${label} ${item.keywords ?? ""}`.toLowerCase();
-        if (!terms.every((t) => hay.includes(t))) return null;
-        const score = (label.startsWith(q) ? 0 : label.includes(q) ? 1 : 2) + (item.group === "Threads" ? 0.5 : 0);
-        return { item, score };
-      })
-      .filter((x): x is { item: Item; score: number } => x !== null)
-      .sort((a, b) => a.score - b.score);
+    const scored: { item: Item; score: number }[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      let ok = true;
+      for (let t = 0; t < terms.length; t++) {
+        if (!item.lowerHaystack.includes(terms[t]!)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const score = (item.lowerLabel.startsWith(q) ? 0 : item.lowerLabel.includes(q) ? 1 : 2) + (item.group === "Threads" ? 0.5 : 0);
+      scored.push({ item, score });
+    }
+    scored.sort((a, b) => a.score - b.score);
     // Keep groups together in their first-seen order.
     const order: string[] = [];
     for (const { item } of scored) if (!order.includes(item.group)) order.push(item.group);
@@ -173,8 +186,6 @@ export function CommandPalette({ open, onClose, onSignOut }: { open: boolean; on
   useEffect(() => {
     list.current?.querySelector(`[data-index="${index}"]`)?.scrollIntoView({ block: "nearest" });
   }, [index]);
-
-  if (!open) return null;
 
   const run = (item: Item | undefined) => {
     if (!item) return;

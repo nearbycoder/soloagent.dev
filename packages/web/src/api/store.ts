@@ -80,6 +80,22 @@ export function useApp<T>(selector: (s: AppState) => T): T {
 
 const sortAgents = (agents: Agent[]) => [...agents].sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.createdAt - b.createdAt);
 const sortThreads = (threads: Thread[]) => [...threads].sort((a, b) => b.updatedAt - a.updatedAt);
+/** O(N) insertion into a descending-by-updatedAt thread list without re-sorting the whole array. */
+function upsertThreadSorted(list: Thread[], thread: Thread): Thread[] {
+  const without: Thread[] = [];
+  let inserted = false;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]!;
+    if (item.id === thread.id) continue;
+    if (!inserted && thread.updatedAt >= item.updatedAt) {
+      without.push(thread);
+      inserted = true;
+    }
+    without.push(item);
+  }
+  if (!inserted) without.push(thread);
+  return without;
+}
 const upsert = <T extends { id: string }>(list: T[] | null, item: T): T[] | null => {
   if (!list) return list;
   const i = list.findIndex((x) => x.id === item.id);
@@ -135,6 +151,11 @@ export async function refreshAll() {
 }
 
 function mergeActivity(fresh: ActivityItem[], current: ActivityItem[]): ActivityItem[] {
+  if (fresh.length === 0) return current;
+  if (fresh.length === 1 && (current.length === 0 || fresh[0]!.id > current[0]!.id)) {
+    const next = [fresh[0]!, ...current];
+    return next.length > 300 ? next.slice(0, 300) : next;
+  }
   const seen = new Set<number>();
   return [...fresh, ...current]
     .filter((item) => (seen.has(item.id) ? false : (seen.add(item.id), true)))
@@ -170,7 +191,7 @@ function onEvent(event: ServerEvent) {
       set({ version: event.version });
       break;
     case "thread.updated":
-      set((s) => ({ threads: s.threads ? sortThreads(upsert(s.threads, event.thread)!) : s.threads }));
+      set((s) => ({ threads: s.threads ? upsertThreadSorted(s.threads, event.thread) : s.threads }));
       break;
     case "thread.deleted":
       set((s) => ({ threads: s.threads?.filter((t) => t.id !== event.threadId) ?? null }));
@@ -302,7 +323,7 @@ export function useIsAdmin(): boolean {
 }
 
 export function agentById(id: string | null | undefined): Agent | undefined {
-  return id ? state.agents?.find((a) => a.id === id) : undefined;
+  return id ? agentMapCache(state.agents).get(id) : undefined;
 }
 
 export function useAgentMap(): Map<string, Agent> {

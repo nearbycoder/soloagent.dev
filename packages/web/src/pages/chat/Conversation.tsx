@@ -88,7 +88,7 @@ export function Conversation({ threadId }: { threadId: string }) {
     if (atBottom.current) scrollToBottom();
   }, [view.messages, view.live, scrollToBottom]);
 
-  const onScroll = async () => {
+  const onScroll = useCallback(async () => {
     const el = scroller.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -99,7 +99,7 @@ export function Conversation({ threadId }: { threadId: string }) {
       const added = await view.loadEarlier();
       if (added === 0) prependFrom.current = null;
     }
-  };
+  }, [view.hasMore, view.loadingEarlier, view.loadEarlier]);
 
   const send = useCallback(
     async (text: string, mode: "steer" | "followUp", files: File[]) => {
@@ -150,6 +150,18 @@ export function Conversation({ threadId }: { threadId: string }) {
     [lastUserText, view.live.busy, send],
   );
   const tail = useMemo(() => ({ thinkingMs: view.liveThinkingMs ?? undefined, shownCalls }), [view.liveThinkingMs, shownCalls]);
+  const lastRunCombinedItems = useMemo(() => {
+    const lastEntry = timeline.entries[timeline.entries.length - 1];
+    if (lastEntry?.kind === "run" && lastEntry.trailing.length > 0) return [...lastEntry.items, ...lastEntry.trailing];
+    return undefined;
+  }, [timeline.entries]);
+  const lastMessage = useMemo(() => {
+    if (!timeline.lastId) return undefined;
+    for (let i = view.messages.length - 1; i >= 0; i--) {
+      if (view.messages[i]!.id === timeline.lastId) return view.messages[i];
+    }
+    return undefined;
+  }, [timeline.lastId, view.messages]);
 
   if (view.notFound) {
     return (
@@ -168,7 +180,6 @@ export function Conversation({ threadId }: { threadId: string }) {
     );
   }
 
-  const lastMessage = timeline.lastId ? view.messages.find((m) => m.id === timeline.lastId) : undefined;
   const retryId = lastMessage?.kind === "assistant" && lastMessage.error && lastMessage.stopReason !== "aborted" ? lastMessage.id : undefined;
 
   // A stopped or errored run already says so on its last message; don't repeat it below.
@@ -238,7 +249,7 @@ export function Conversation({ threadId }: { threadId: string }) {
                     <Fragment key={entry.key}>
                       <RunView
                         agent={agentMap.get(entry.agentId)}
-                        items={attach && entry.trailing.length ? [...entry.items, ...entry.trailing] : entry.items}
+                        items={attach && lastRunCombinedItems ? lastRunCombinedItems : entry.items}
                         head={entry.head}
                         results={results}
                         live={isLast || liveRuns.has(entry.key) ? view.live : IDLE_LIVE}

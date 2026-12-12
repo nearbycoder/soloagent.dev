@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   AlarmClock,
   ArrowRight,
@@ -309,7 +309,7 @@ export function LiveDot() {
 }
 
 /** A number tile. With `to` it links to the page behind it; without (pages a member can't open) it's static. */
-function Stat({ label, value, icon, sub, to, tone }: { label: string; value: string | null; icon: ReactNode; sub?: ReactNode; to?: string; tone?: "warning" }) {
+const Stat = memo(function Stat({ label, value, icon, sub, to, tone }: { label: string; value: string | null; icon: ReactNode; sub?: ReactNode; to?: string; tone?: "warning" }) {
   const Tag = to ? "a" : "div";
   return (
     <Tag
@@ -329,7 +329,7 @@ function Stat({ label, value, icon, sub, to, tone }: { label: string; value: str
       {to && <ArrowUpRight className="absolute right-3 top-3.5 size-3.5 text-faint opacity-0 transition-opacity group-hover:opacity-100" />}
     </Tag>
   );
-}
+});
 
 type Step = { done: boolean; title: string; body: string; cta: string; icon: ReactNode; to: string };
 
@@ -399,7 +399,7 @@ const PRESENCE_PILL: Record<AgentPresence, { label: string; className: string; d
   idle: { label: "idle", className: "border-border bg-surface-2/60 text-faint", dot: "bg-faint" },
 };
 
-function FleetCard({ agent, index, threads, activity, spend }: { agent: Agent; index: number; threads: number; activity?: AgentActivity; spend?: AgentSpend }) {
+const FleetCard = memo(function FleetCard({ agent, index, threads, activity, spend }: { agent: Agent; index: number; threads: number; activity?: AgentActivity; spend?: AgentSpend }) {
   const presence = activity?.presence ?? "idle";
   const pill = PRESENCE_PILL[presence];
   const thread = activity?.thread;
@@ -470,7 +470,7 @@ function FleetCard({ agent, index, threads, activity, spend }: { agent: Agent; i
       </div>
     </Card>
   );
-}
+});
 
 // ---------------------------------------------------------------------------
 // Event stream
@@ -497,8 +497,17 @@ export function ActivityFeed({ limit, className, types }: { limit?: number; clas
   const agentMap = useAgentMap();
   const [, tick] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => tick((n) => n + 1), 30_000);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (!document.hidden) tick((n) => n + 1);
+    }, 30_000);
+    const onVis = () => {
+      if (!document.hidden) tick((n) => n + 1);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
   const filtered = useMemo(() => (types ? activity.filter((item) => types.includes(item.type)) : activity), [activity, types]);
 

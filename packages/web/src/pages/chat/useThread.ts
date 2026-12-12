@@ -38,23 +38,29 @@ export function useThread(threadId: string): ThreadView {
     setNotFound(false);
     timing.current = { start: null, ms: null };
     let disposed = false;
+    const ac = new AbortController();
 
     client
-      .thread(threadId)
+      .request<import("@soloagent/client").ThreadSnapshot>("GET", `/threads/${encodeURIComponent(threadId)}`, undefined, { signal: ac.signal })
       .then((snapshot) => {
         if (disposed) return;
         setState((s) => (s.thread ? s : { thread: snapshot.thread, messages: snapshot.messages, hasMore: snapshot.hasMore, live: snapshot.live }));
         setLoaded(true);
       })
       .catch((error) => {
-        if (disposed) return;
+        if (disposed || (error instanceof DOMException && error.name === "AbortError")) return;
         if (error instanceof SoloApiError && error.status === 404) setNotFound(true);
         else toast.error(error, "Could not load thread");
         setLoaded(true);
       });
 
-    if (!stream) return () => void (disposed = true);
+    if (!stream)
+      return () => {
+        disposed = true;
+        ac.abort();
+      };
     const off = stream.on((event) => {
+      if (!event.type.startsWith("thread.")) return;
       if (event.type === "thread.snapshot" && event.snapshot.thread.id === threadId) setLoaded(true);
       if (event.type === "thread.deleted" && event.threadId === threadId) setNotFound(true);
       if (event.type === "thread.live" && event.threadId === threadId) {
@@ -77,6 +83,7 @@ export function useThread(threadId: string): ThreadView {
     const unsubscribe = stream.subscribe(threadId);
     return () => {
       disposed = true;
+      ac.abort();
       off();
       unsubscribe();
     };

@@ -1,4 +1,11 @@
 const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "narrow" });
+const fmtShortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const fmtShortDateYear = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "2-digit" });
+const fmtLongDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+const fmtClock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const fmtFull = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const fmtDay = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "short", day: "numeric" });
+const fmtDayYear = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "short", day: "numeric", year: "numeric" });
 
 /** "now", "3m", "2h", "Yesterday", "Mar 4" — compact, for lists. */
 export function shortTime(at: number, now = Date.now()): string {
@@ -8,7 +15,7 @@ export function shortTime(at: number, now = Date.now()): string {
   if (diff < 86_400_000) return `${Math.round(diff / 3_600_000)}h`;
   if (diff < 7 * 86_400_000) return `${Math.round(diff / 86_400_000)}d`;
   const d = new Date(at);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(d.getFullYear() !== new Date(now).getFullYear() ? { year: "2-digit" } : {}) });
+  return d.getFullYear() !== new Date(now).getFullYear() ? fmtShortDateYear.format(d) : fmtShortDate.format(d);
 }
 
 /** "3 minutes ago" style. */
@@ -19,15 +26,15 @@ export function relativeTime(at: number, now = Date.now()): string {
   if (abs < 3_600_000) return rtf.format(Math.round(diff / 60_000), "minute");
   if (abs < 86_400_000) return rtf.format(Math.round(diff / 3_600_000), "hour");
   if (abs < 30 * 86_400_000) return rtf.format(Math.round(diff / 86_400_000), "day");
-  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  return fmtLongDate.format(at);
 }
 
 export function clockTime(at: number): string {
-  return new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return fmtClock.format(at);
 }
 
 export function fullDate(at: number): string {
-  return new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  return fmtFull.format(at);
 }
 
 export function dayLabel(at: number, now = Date.now()): string {
@@ -37,7 +44,7 @@ export function dayLabel(at: number, now = Date.now()): string {
   const days = Math.round((start(today) - start(d)) / 86_400_000);
   if (days === 0) return "Today";
   if (days === 1) return "Yesterday";
-  return d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric", ...(d.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) });
+  return d.getFullYear() !== today.getFullYear() ? fmtDayYear.format(d) : fmtDay.format(d);
 }
 
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
@@ -90,26 +97,36 @@ export function initials(name: string): string {
   return (parts.length === 1 ? parts[0]!.slice(0, 2) : parts[0]![0]! + parts[1]![0]!).toUpperCase();
 }
 
+const RE_DIACRITICS = /[̀-ͯ]/g;
+const RE_SLUG_SEP = /[^a-z0-9]+/g;
+const RE_SLUG_TRIM = /^-+|-+$/g;
+const RE_PREVIEW_FENCE = /```[\s\S]*?```/g;
+const RE_PREVIEW_CODE = /`([^`]+)`/g;
+const RE_PREVIEW_IMG = /!\[[^\]]*]\([^)]*\)/g;
+const RE_PREVIEW_LINK = /\[([^\]]+)]\([^)]*\)/g;
+const RE_PREVIEW_SYNTAX = /[*_~#>]+/g;
+const RE_PREVIEW_WS = /\s+/g;
+
 /** Turn "Code Reviewer" into "code-reviewer". */
 export function slugify(name: string): string {
   return name
     .toLowerCase()
     .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
+    .replace(RE_DIACRITICS, "")
+    .replace(RE_SLUG_SEP, "-")
+    .replace(RE_SLUG_TRIM, "")
     .slice(0, 32);
 }
 
 /** Strip markdown syntax for one-line previews. */
 export function plainPreview(text: string): string {
   return text
-    .replace(/```[\s\S]*?```/g, " [code] ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/!\[[^\]]*]\([^)]*\)/g, "")
-    .replace(/\[([^\]]+)]\([^)]*\)/g, "$1")
-    .replace(/[*_~#>]+/g, "")
-    .replace(/\s+/g, " ")
+    .replace(RE_PREVIEW_FENCE, " [code] ")
+    .replace(RE_PREVIEW_CODE, "$1")
+    .replace(RE_PREVIEW_IMG, "")
+    .replace(RE_PREVIEW_LINK, "$1")
+    .replace(RE_PREVIEW_SYNTAX, "")
+    .replace(RE_PREVIEW_WS, " ")
     .trim();
 }
 

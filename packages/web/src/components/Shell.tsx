@@ -114,6 +114,17 @@ export function Shell({ onSignOut }: { onSignOut: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Warm the most-visited Chat route chunk during idle time so opening a conversation feels instant.
+  useEffect(() => {
+    const idle = (globalThis as { requestIdleCallback?: (cb: () => void) => number; cancelIdleCallback?: (id: number) => void });
+    if (idle.requestIdleCallback) {
+      const id = idle.requestIdleCallback(() => void import("../pages/chat/Chat.tsx"));
+      return () => idle.cancelIdleCallback?.(id);
+    }
+    const id = setTimeout(() => void import("../pages/chat/Chat.tsx"), 1500);
+    return () => clearTimeout(id);
+  }, []);
+
   const threadTitle = useApp((s) => (route.page === "chat" && route.threadId ? s.threads?.find((t) => t.id === route.threadId)?.title : undefined));
   useEffect(() => {
     const label = threadTitle || NAV.find((n) => n.page === route.page)?.label;
