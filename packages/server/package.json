@@ -9,9 +9,9 @@
   "dependencies": {
     "@soloagent/core": "*",
     "@soloagent/client": "*",
-    "hono": "^5.0.2",
-    "@hono/node-server": "^2.1.11",
-    "ws": "^8.23.2"
+    "hono": "^5.0.3",
+    "@hono/node-server": "^2.1.13",
+    "ws": "^8.23.4"
   },
   "scripts": {
     "dev": "node --watch src/main.ts"
