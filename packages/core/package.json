@@ -13,12 +13,12 @@
     "@earendil-works/chord": "1.10.0",
     "@earendil-works/pi-schema": "1.10.0",
     "@soloagent/client": "*",
-    "@slack/bolt": "^5.2.0",
+    "@slack/bolt": "^5.2.1",
     "discord.js": "^14.28.1",
     "grammy": "^1.48.0"
   },
   "devDependencies": {
     "@types/ws": "^8.18.2",
-    "ws": "^8.23.2"
+    "ws": "^8.23.4"
   }
 }
